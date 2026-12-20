@@ -1,0 +1,5 @@
+config BR2_PACKAGE_PIBRICK_INSTALLER_TUI
+    bool "piBrick Installer TUI"
+    help
+      Standalone terminal UI for the piBrick OS installer.
+      Uses the Linux virtual console, termios, poll, and evdev.

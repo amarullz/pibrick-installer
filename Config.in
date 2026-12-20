@@ -1,0 +1,7 @@
+menu "piBrick Installer"
+
+comment "piBrick Installer packages and configuration"
+
+source "$BR2_EXTERNAL_PIBRICK_PATH/package/pibrick-panel/Config.in"
+source "$BR2_EXTERNAL_PIBRICK_PATH/package/pibrick-installer-tui/Config.in"
+endmenu

@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+/plugin/;
+
+/ {
+    compatible = "brcm,bcm2712",
+                 "raspberrypi,5-compute-module",
+                 "raspberrypi,5-model-b";
+
+    /* piBrick AMOLED panel on CM5 DSI1 */
+    fragment@0 {
+        target = <&dsi1>;
+
+        __overlay__ {
+            status = "okay";
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            port {
+                dsi_out_port: endpoint {
+                    remote-endpoint = <&panel_dsi_port>;
+                };
+            };
+
+            pibrick: pibrick@0 {
+                compatible = "pibrick,amoled";
+                status = "okay";
+                reg = <0>;
+
+                reset-gpios = <&gpio 20 1>;
+                te-gpios = <&gpio 47 1>;
+                touch-reset-gpios = <&gpio 17 1>;
+
+                rotation = <0>;
+
+                port {
+                    panel_dsi_port: endpoint {
+                        remote-endpoint = <&dsi_out_port>;
+                    };
+                };
+            };
+        };
+    };
+
+    /* Preserve the original GPIO47 pin configuration. */
+    fragment@1 {
+        target = <&gpio>;
+
+        __overlay__ {
+            pibrick_pins: pibrick_pins {
+                brcm,pins = <47>;
+                brcm,function = <1>;
+                brcm,pull = <1>;
+            };
+        };
+    };
+
+    /*
+     * I2C0 must remain enabled.
+     *
+     * The panel driver probes addresses 0x38 and 0x5a directly.
+     * Do not add touchscreen child nodes here.
+     */
+    fragment@2 {
+        target = <&i2c0>;
+
+        __overlay__ {
+            #address-cells = <1>;
+            #size-cells = <0>;
+            status = "okay";
+        };
+    };
+};

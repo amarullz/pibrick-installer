@@ -1,0 +1,8 @@
+config BR2_PACKAGE_PIBRICK_PANEL
+    bool "piBrick AMOLED panel driver"
+    depends on BR2_LINUX_KERNEL
+    help
+      piBrick PocketCM5 AMOLED MIPI-DSI panel driver.
+
+      Supports automatic panel detection through I2C0.
+      Only the panel driver is built by this package.

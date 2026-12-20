@@ -1,0 +1,25 @@
+# Downloaded dependencies and extracted source trees
+/_old
+/dl/
+/work/
+
+# Buildroot output and generated artifacts
+/output/
+/build/
+/images/
+/.config
+/.config.old
+
+# Build logs and temporary files
+*.log
+*.tmp
+*.bak
+*.orig
+
+# Local environment and editor files
+.env
+.env.*
+!.env.example
+*.swp
+*~
+.DS_Store

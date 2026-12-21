@@ -31,8 +31,10 @@ int main(void) {
     signal(SIGTERM, handle_signal);
     configure_terminal();
     atexit(restore_terminal);
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
     find_mouse();
     if (mouse_fd < 0) fprintf(stderr, "No relative mouse found in /dev/input; keyboard navigation remains available.\n");
+#endif
 
     draw_screen();
 
@@ -47,18 +49,22 @@ int main(void) {
         nfds_t count = 1;
         fds[0].fd = STDIN_FILENO;
         fds[0].events = POLLIN;
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
         if (mouse_fd >= 0) {
             fds[1].fd = mouse_fd;
             fds[1].events = POLLIN;
             count = 2;
         }
+#endif
 
         int result = poll(fds, count, 100);
         if (result > 0 && (fds[0].revents & POLLIN)) {
             int key = read_key();
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
             /* A keyboard action starts a fresh mouse gesture. */
             mouse_delta_y = 0;
             mouse_ignore_until = now_ms() + MOUSE_DEBOUNCE_MS;
+#endif
             if (page == PAGE_PASSWORD) {
                 if (key == 27) {
                     back_page();
@@ -75,7 +81,7 @@ int main(void) {
                 }
             } else if (key == 1001) move_selection(-1);
             else if (key == 1002) move_selection(1);
-            else if (key == 27) back_page();
+            else if (key == 27 || key == 8 || key == 127) back_page();
             else if (key == 13 || key == ' ') next_page();
             else if (key >= '1' && key <= '9') {
                 int item = key - '1';
@@ -88,9 +94,11 @@ int main(void) {
             }
         }
 
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
         if (count == 2 && (fds[1].revents & POLLIN)) {
             handle_mouse_events();
         }
+#endif
 
         if (result == 0) {
             if (page == PAGE_CONNECTING && ++demo_tick > 8) {

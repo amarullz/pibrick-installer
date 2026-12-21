@@ -2,6 +2,7 @@
  * Included by installer_tui.c; do not compile this file separately.
  */
 
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
 static int supports_mouse(int fd) {
     unsigned long evbits[(EV_MAX + sizeof(long) * 8) / (sizeof(long) * 8)] = {0};
     unsigned long relbits[(REL_MAX + sizeof(long) * 8) / (sizeof(long) * 8)] = {0};
@@ -61,6 +62,8 @@ static void handle_mouse_events(void) {
         }
     }
 }
+
+#endif /* !PIBRICK_TUI_DISABLE_MOUSE */
 
 static int read_key(void) {
     unsigned char c;

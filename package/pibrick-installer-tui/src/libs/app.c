@@ -3,8 +3,10 @@
  */
 
 #define MAX_ITEMS 5
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
 #define MOUSE_MOVE_THRESHOLD 40
 #define MOUSE_DEBOUNCE_MS 150
+#endif
 #define ESC_TIMEOUT_MS 35
 
 typedef enum {
@@ -33,9 +35,11 @@ typedef struct {
 static struct termios original_termios;
 static int terminal_configured;
 static int running = 1;
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
 static int mouse_fd = -1;
 static int mouse_delta_y;
 static long long mouse_ignore_until;
+#endif
 static Page page = PAGE_WELCOME;
 static int progress_value;
 static int demo_tick;

@@ -2,20 +2,28 @@
  * Included by installer_tui.c; do not compile this file separately.
  */
 
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
 static long long now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+#endif
 
 static void restore_terminal(void) {
     if (terminal_configured) {
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
         printf("\033[0m\033[?25h\033[?1000l\033[?1002l\033[?1006l\033[?1049l");
+#else
+        printf("\033[0m\033[?25h\033[?1049l");
+#endif
         fflush(stdout);
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &original_termios);
         terminal_configured = 0;
     }
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
     if (mouse_fd >= 0) { close(mouse_fd); mouse_fd = -1; }
+#endif
 }
 
 static void handle_signal(int sig) {
@@ -47,7 +55,11 @@ static void configure_terminal(void) {
     raw.c_cc[VTIME] = 0;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) < 0) { perror("tcsetattr"); exit(EXIT_FAILURE); }
     terminal_configured = 1;
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
     printf("\033[?1049h\033[?25l\033[?1000h\033[?1002h\033[?1006h");
+#else
+    printf("\033[?1049h\033[?25l");
+#endif
     fflush(stdout);
 }
 

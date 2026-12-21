@@ -1,0 +1,6 @@
+/build/
+/output/
+/src/build/
+*.o
+*.a
+*.so

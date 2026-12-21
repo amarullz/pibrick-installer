@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <linux/input-event-codes.h>
+#include <linux/fs.h>
+#include <mntent.h>
+#include <sys/sysmacros.h>
 #include <locale.h>
 #include <poll.h>
 #include <signal.h>
@@ -23,10 +26,12 @@
 
 /* Single translation unit: libraries are included, not compiled separately. */
 #include "libs/terminal.c"
+#include "libs/wifi.c"
 #include "libs/ui.c"
 #include "libs/input.c"
 #include "libs/release.c"
 #include "libs/download.c"
+#include "libs/flash.c"
 
 /* Run an interactive shell as a child process. Restore the user's terminal
  * before launching it, then re-enter the TUI terminal mode when it exits. */
@@ -76,8 +81,85 @@ int main(void) {
     draw_screen();
 
     while (running) {
+#ifndef PIBRICK_TUI_NATIVE
+        if (page == PAGE_CONNECTING && !wifi_connection_attempted) {
+            wifi_connection_attempted = 1;
+            ui_loading_message = "Authenticating and requesting an IP address...";
+            ui_loading = 1;
+            draw_screen();
+            int wifi_result = wifi_connect_network();
+            ui_loading = 0;
+            if (wifi_result == 0) {
+                open_release_page();
+            } else {
+                menus[PAGE_WIFI].subtitle = wifi_last_error();
+                page = PAGE_WIFI;
+                draw_screen();
+            }
+        }
+#endif
         /* Download synchronously after the download page has been painted.
          * The downloader updates the progress UI while curl is running. */
+        if (page == PAGE_FLASH && !flash_attempted) {
+            flash_attempted = 1;
+            flash_failed = 0;
+            progress_value = 0;
+            menus[PAGE_FLASH].subtitle = "Writing the image. Do not power off your device.";
+            draw_screen();
+
+            int flash_result = flash_selected_image();
+            if (flash_result == 0) {
+                flash_failed = 0;
+                verify_attempted = 0;
+                verify_failed = 0;
+                progress_value = 0;
+                progress_current_bytes = 0;
+                progress_total_bytes = 0;
+                progress_speed_bytes_sec = 0.0;
+                menus[PAGE_VERIFY].subtitle = "Comparing the written data with the original image...";
+                page = PAGE_VERIFY;
+            } else {
+                flash_failed = 1;
+                if (flash_error[0]) {
+                    char error_message[sizeof(flash_error)];
+                    snprintf(error_message, sizeof(error_message), "%s", flash_error);
+                    snprintf(flash_error, sizeof(flash_error), "%.105s - Enter to retry", error_message);
+                    menus[PAGE_FLASH].subtitle = flash_error;
+                } else {
+                    menus[PAGE_FLASH].subtitle = "Writing failed. Enter to retry.";
+                }
+            }
+            draw_screen();
+        }
+
+        if (page == PAGE_VERIFY && !verify_attempted) {
+            verify_attempted = 1;
+            verify_failed = 0;
+            progress_value = 0;
+            menus[PAGE_VERIFY].subtitle = "Reading back the target and comparing image data...";
+            draw_screen();
+
+            int verify_result = flash_verify_selected_image();
+            if (verify_result == 0) {
+                verify_failed = 0;
+                progress_value = 100;
+                menus[PAGE_SUCCESS].subtitle = "Image written and readback verified successfully";
+                page = PAGE_SUCCESS;
+            } else {
+                verify_failed = 1;
+                if (flash_error[0]) {
+                    char error_message[sizeof(flash_error)];
+                    snprintf(error_message, sizeof(error_message), "%s", flash_error);
+                    snprintf(flash_error, sizeof(flash_error),
+                             "%.105s - Enter to retry verification", error_message);
+                    menus[PAGE_VERIFY].subtitle = flash_error;
+                } else {
+                    menus[PAGE_VERIFY].subtitle = "Readback verification failed. Enter to retry.";
+                }
+            }
+            draw_screen();
+        }
+
         if (page == PAGE_DOWNLOAD && !download_attempted) {
             download_attempted = 1;
             progress_value = 0;
@@ -114,6 +196,7 @@ int main(void) {
         int old_selected = menus[page].selected;
         int old_progress = progress_value;
         size_t old_password_len = wifi_password_len;
+        size_t old_ssid_len = wifi_ssid_len;
         int rows = 24, cols = 80;
 
         struct pollfd fds[2];
@@ -136,7 +219,18 @@ int main(void) {
             mouse_delta_y = 0;
             mouse_ignore_until = now_ms() + MOUSE_DEBOUNCE_MS;
 #endif
-            if (page == PAGE_PASSWORD) {
+            if (page == PAGE_SSID) {
+                if (key == 27) {
+                    back_page();
+                } else if (key == 13) {
+                    if (wifi_ssid_len > 0) next_page();
+                } else if (key == 8 || key == 127) {
+                    if (wifi_ssid_len > 0) wifi_ssid_input[--wifi_ssid_len] = '\0';
+                } else if (key >= 32 && key <= 126 && wifi_ssid_len < WIFI_SSID_MAX) {
+                    wifi_ssid_input[wifi_ssid_len++] = (char)key;
+                    wifi_ssid_input[wifi_ssid_len] = '\0';
+                }
+            } else if (page == PAGE_PASSWORD) {
                 if (key == 27) {
                     back_page();
                 } else if (key == 13) {
@@ -160,8 +254,6 @@ int main(void) {
                     menus[page].selected = item;
                     next_page();
                 }
-            } else if (key == 'q' || key == 'Q') {
-                running = 0;
             }
         }
 
@@ -176,19 +268,14 @@ int main(void) {
             launch_terminal_child();
         }
 
+#ifdef PIBRICK_TUI_NATIVE
         if (result == 0) {
             if (page == PAGE_CONNECTING && ++demo_tick > 8) {
                 open_release_page();
                 demo_tick = 0;
             }
-            if (page == PAGE_FLASH || page == PAGE_VERIFY) {
-                progress_value += 2;
-                if (progress_value >= 100) {
-                    progress_value = 100;
-                    next_page();
-                }
-            }
         }
+#endif
 
         if (!running) break;
 
@@ -197,6 +284,9 @@ int main(void) {
         } else if (page == PAGE_PASSWORD && wifi_password_len != old_password_len) {
             if (terminal_size(&rows, &cols) == 0 && rows >= 20 && cols >= 50)
                 redraw_password_field(rows, cols);
+        } else if (page == PAGE_SSID && wifi_ssid_len != old_ssid_len) {
+            if (terminal_size(&rows, &cols) == 0 && rows >= 20 && cols >= 50)
+                redraw_ssid_field(rows, cols);
         } else if (menus[page].selected != old_selected) {
             if (terminal_size(&rows, &cols) == 0 && rows >= 20 && cols >= 50) {
                 int top = page == PAGE_CONNECTING ? 5 : 4;

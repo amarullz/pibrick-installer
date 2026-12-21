@@ -2,7 +2,18 @@
  * Included by installer_tui.c; do not compile this file separately.
  */
 
-#define MAX_ITEMS 8
+#define MAX_ITEMS 12
+#define WIFI_SSID_MAX 32
+#ifndef PIBRICK_TUI_NATIVE
+typedef enum {
+    WIFI_SECURITY_OPEN,
+    WIFI_SECURITY_PSK,
+    WIFI_SECURITY_SAE,
+    WIFI_SECURITY_SAE_ONLY,
+    WIFI_SECURITY_UNSUPPORTED
+} WifiSecurity;
+static WifiSecurity wifi_selected_security = WIFI_SECURITY_PSK;
+#endif
 #ifndef PIBRICK_TUI_DISABLE_MOUSE
 #define MOUSE_MOVE_THRESHOLD 40
 #define MOUSE_DEBOUNCE_MS 150
@@ -20,7 +31,7 @@
 #endif
 
 typedef enum {
-    PAGE_WELCOME, PAGE_WIFI, PAGE_PASSWORD, PAGE_CONNECTING,
+    PAGE_WELCOME, PAGE_WIFI, PAGE_SSID, PAGE_PASSWORD, PAGE_CONNECTING,
     PAGE_RELEASE, PAGE_EDITION, PAGE_TARGET, PAGE_CONFIRM,
     PAGE_DOWNLOAD, PAGE_FLASH, PAGE_VERIFY, PAGE_SUCCESS, PAGE_COUNT
 } Page;
@@ -53,6 +64,10 @@ static long long mouse_ignore_until;
 #endif
 static Page page = PAGE_WELCOME;
 static int progress_value;
+static unsigned long long progress_current_bytes;
+static unsigned long long progress_total_bytes;
+static unsigned long long progress_target_bytes;
+static double progress_speed_bytes_sec;
 /* Suppress menu rendering while synchronous online operations are running. */
 static int ui_loading;
 static const char *ui_loading_message = "Please wait...";
@@ -67,6 +82,11 @@ static ReleaseEdition release_editions[2];
 static int selected_edition_index;
 static int download_attempted;
 static int download_failed;
+static int flash_attempted;
+static int flash_failed;
+static int verify_attempted;
+static int verify_failed;
+static char flash_error[192];
 static char download_directory[512];
 static char downloaded_image_path[1024];
 static char download_error[160];
@@ -79,10 +99,23 @@ static int target_device_count;
 #define WIFI_PASSWORD_MAX 63
 static char wifi_password[WIFI_PASSWORD_MAX + 1];
 static size_t wifi_password_len;
+static char wifi_ssid_input[WIFI_SSID_MAX + 1];
+static size_t wifi_ssid_len;
+static int wifi_manual_entry;
+static int wifi_connection_attempted;
+
+#ifndef PIBRICK_TUI_NATIVE
+static int wifi_scan_networks(void);
+static int wifi_select_network(int index);
+static void wifi_select_manual(const char *ssid);
+static int wifi_connect_network(void);
+static const char *wifi_last_error(void);
+#endif
 
 static Menu menus[PAGE_COUNT] = {
     [PAGE_WELCOME] = {"Welcome to piBrick OS", "A simple installer for your piBrick device", {"Start installation", "------", "Open Terminal", "------", "Reboot", "Power off"}, 6, 0},
     [PAGE_WIFI] = {"Connect to Wi-Fi", "Select a wireless network", {"piBrick-Home       WPA2   [||||]", "Workshop           WPA2   [||| ]", "Mobile Hotspot     WPA2   [||  ]", "Other network...", "Rescan networks"}, 5, 0},
+    [PAGE_SSID] = {"Hidden Wi-Fi network", "Enter the network name (SSID)", {NULL}, 0, 0},
     [PAGE_PASSWORD] = {"Wi-Fi password", "Enter the password for the selected network", {NULL}, 0, 0},
     [PAGE_CONNECTING] = {"Connecting to Wi-Fi", "Please wait while the installer connects", {"Connecting to piBrick-Home..."}, 1, 0},
     [PAGE_RELEASE] = {"Select piBrick OS release", "Loading available releases from GitHub...", {"Loading releases..."}, 1, 0},
@@ -99,6 +132,23 @@ static Menu menus[PAGE_COUNT] = {
 static int load_releases(void);
 static int load_release_assets(int release_index);
 static void draw_screen(void);
+
+static void open_wifi_page(void) {
+    page = PAGE_WIFI;
+#ifdef PIBRICK_TUI_NATIVE
+    menus[PAGE_WIFI].subtitle = "Select a wireless network";
+    draw_screen();
+#else
+    menus[PAGE_WIFI].subtitle = "Scanning for wireless networks...";
+    ui_loading_message = "Scanning for nearby Wi-Fi networks...";
+    ui_loading = 1;
+    draw_screen();
+    int result = wifi_scan_networks();
+    ui_loading = 0;
+    if (result < 0) menus[PAGE_WIFI].subtitle = wifi_last_error();
+    draw_screen();
+#endif
+}
 
 static void open_release_page(void) {
     page = PAGE_RELEASE;
@@ -167,7 +217,7 @@ static void next_page(void) {
     switch (page) {
         case PAGE_WELCOME:
             switch (menus[PAGE_WELCOME].selected) {
-                case 0: page = PAGE_WIFI; break;       /* Start installation */
+                case 0: open_wifi_page(); break;       /* Start installation */
                 case 2: open_terminal_requested = 1; break; /* Open an interactive child shell */
                 case 4: running = 0; break;            /* Reboot action hook */
                 case 5: running = 0; break;            /* Power-off action hook */
@@ -175,13 +225,70 @@ static void next_page(void) {
             }
             break;
         case PAGE_WIFI:
+#ifdef PIBRICK_TUI_NATIVE
             if (menus[PAGE_WIFI].selected == 4) break;
             wifi_name = menus[PAGE_WIFI].selected == 1 ? "Workshop" : menus[PAGE_WIFI].selected == 2 ? "Mobile Hotspot" : menus[PAGE_WIFI].selected == 3 ? "Other network" : "piBrick-Home";
+            wifi_manual_entry = 0;
+#else
+            if (menus[PAGE_WIFI].selected == menus[PAGE_WIFI].count - 1) {
+                menus[PAGE_WIFI].subtitle = "Scanning for wireless networks...";
+                ui_loading_message = "Scanning for nearby Wi-Fi networks...";
+                ui_loading = 1;
+                draw_screen();
+                int result = wifi_scan_networks();
+                ui_loading = 0;
+                if (result < 0) menus[PAGE_WIFI].subtitle = wifi_last_error();
+                draw_screen();
+                break;
+            }
+            if (menus[PAGE_WIFI].selected == menus[PAGE_WIFI].count - 2) {
+                wifi_manual_entry = 1;
+                wifi_ssid_input[0] = '\0';
+                wifi_ssid_len = 0;
+                page = PAGE_SSID;
+                break;
+            }
+            wifi_manual_entry = 0;
+            if (wifi_select_network(menus[PAGE_WIFI].selected) != 0) {
+                menus[PAGE_WIFI].subtitle = wifi_last_error();
+                draw_screen();
+                break;
+            }
+            memset(wifi_password, 0, sizeof(wifi_password));
+            wifi_password_len = 0;
+            if (wifi_selected_security == WIFI_SECURITY_OPEN) {
+                page = PAGE_CONNECTING;
+                wifi_connection_attempted = 0;
+            } else {
+                page = PAGE_PASSWORD;
+            }
+            break;
+#endif
             memset(wifi_password, 0, sizeof(wifi_password));
             wifi_password_len = 0;
             page = PAGE_PASSWORD; break;
-        case PAGE_PASSWORD: page = PAGE_CONNECTING; demo_tick = 0; break;
-        case PAGE_CONNECTING: open_release_page(); break;
+        case PAGE_SSID:
+            if (wifi_ssid_len > 0) {
+#ifndef PIBRICK_TUI_NATIVE
+                wifi_select_manual(wifi_ssid_input);
+#else
+                wifi_name = wifi_ssid_input;
+#endif
+                memset(wifi_password, 0, sizeof(wifi_password));
+                wifi_password_len = 0;
+                page = PAGE_PASSWORD;
+            }
+            break;
+        case PAGE_PASSWORD:
+            page = PAGE_CONNECTING;
+            demo_tick = 0;
+            wifi_connection_attempted = 0;
+            break;
+        case PAGE_CONNECTING:
+#ifdef PIBRICK_TUI_NATIVE
+            open_release_page();
+#endif
+            break;
         case PAGE_RELEASE:
             if (release_count <= 0) {
                 ui_loading_message = "Fetching available releases from GitHub...";
@@ -263,6 +370,11 @@ static void next_page(void) {
             }
             download_attempted = 0;
             download_failed = 0;
+            flash_attempted = 0;
+            flash_failed = 0;
+            verify_attempted = 0;
+            verify_failed = 0;
+            flash_error[0] = '\0';
             download_error[0] = '\0';
             menus[PAGE_DOWNLOAD].subtitle = "Preparing image download...";
             page = PAGE_DOWNLOAD;
@@ -281,8 +393,28 @@ static void next_page(void) {
                 progress_value = 0;
             }
             break;
-        case PAGE_FLASH: page = PAGE_VERIFY; progress_value = 0; break;
-        case PAGE_VERIFY: page = PAGE_SUCCESS; break;
+        case PAGE_FLASH:
+            if (flash_failed) {
+                flash_attempted = 0;
+                flash_failed = 0;
+                flash_error[0] = '\0';
+                menus[PAGE_FLASH].subtitle = "Retrying image write...";
+                progress_value = 0;
+                draw_screen();
+            }
+            break;
+        case PAGE_VERIFY:
+            if (verify_failed) {
+                verify_attempted = 0;
+                verify_failed = 0;
+                flash_error[0] = '\0';
+                menus[PAGE_VERIFY].subtitle = "Retrying readback verification...";
+                progress_value = 0;
+                draw_screen();
+            } else {
+                page = PAGE_SUCCESS;
+            }
+            break;
         case PAGE_SUCCESS: running = 0; break;
         default: break;
     }
@@ -291,16 +423,17 @@ static void next_page(void) {
 static void back_page(void) {
     switch (page) {
         case PAGE_WIFI: page = PAGE_WELCOME; break;
-        case PAGE_PASSWORD: page = PAGE_WIFI; break;
+        case PAGE_SSID: page = PAGE_WIFI; break;
+        case PAGE_PASSWORD: page = wifi_manual_entry ? PAGE_SSID : PAGE_WIFI; break;
         case PAGE_CONNECTING: page = PAGE_PASSWORD; break;
         case PAGE_RELEASE: page = PAGE_WIFI; break;
         case PAGE_EDITION: page = PAGE_RELEASE; break;
         case PAGE_TARGET: page = PAGE_EDITION; break;
         case PAGE_CONFIRM: page = PAGE_TARGET; break;
         case PAGE_DOWNLOAD: page = PAGE_CONFIRM; break;
-        case PAGE_FLASH: page = PAGE_DOWNLOAD; break;
-        case PAGE_VERIFY: page = PAGE_FLASH; break;
-        case PAGE_SUCCESS: page = PAGE_VERIFY; break;
+        case PAGE_FLASH: break; /* Never navigate away during or after a disk write attempt. */
+        case PAGE_VERIFY: break; /* Do not leave while readback is running. */
+        case PAGE_SUCCESS: break;
         default: break;
     }
 }

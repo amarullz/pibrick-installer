@@ -33,7 +33,7 @@ alias build-arm-dynamic='./scripts/build.sh --aarch64 --dynamic'
 alias build-native='./scripts/build.sh --native'
 
 # Run the native standalone build.
-alias run='./build/native/pibrick-installer-tui'
+alias run='sudo ./build/native/pibrick-installer-tui'
 
 # Simulated eMMC/NVMe devices (loop-backed; requires sudo to start/stop).
 # Each device can be activated or stopped independently.

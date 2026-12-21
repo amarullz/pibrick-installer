@@ -103,6 +103,97 @@ static int download_confirm_cancel(pid_t child) {
     return 0;
 }
 
+
+static unsigned long long download_remote_size(const char *url) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return 0;
+    pid_t child = fork();
+    if (child < 0) {
+        close(pipefd[0]); close(pipefd[1]);
+        return 0;
+    }
+    if (child == 0) {
+        close(pipefd[0]);
+        (void)dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        int nullfd = open("/dev/null", O_WRONLY);
+        if (nullfd >= 0) { (void)dup2(nullfd, STDERR_FILENO); close(nullfd); }
+        execlp("curl", "curl", "--head", "--location", "--silent", "--show-error",
+               "--fail", "--connect-timeout", "15", "--output", "/dev/null",
+               "--write-out", "%{remote_filesize}", url, (char *)NULL);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    char output[64] = {0};
+    size_t used = 0;
+    while (used + 1 < sizeof(output)) {
+        ssize_t n = read(pipefd[0], output + used, sizeof(output) - used - 1);
+        if (n > 0) used += (size_t)n;
+        else if (n == 0) break;
+        else if (errno != EINTR) break;
+    }
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        char *end = NULL;
+        unsigned long long value = strtoull(output, &end, 10);
+        if (end != output && value > 0) return value;
+    }
+
+    /* Some redirect/CDN responses do not populate %{remote_filesize}.
+     * Fall back to the final Content-Length header from the redirect chain. */
+    if (pipe(pipefd) != 0) return 0;
+    child = fork();
+    if (child < 0) {
+        close(pipefd[0]); close(pipefd[1]);
+        return 0;
+    }
+    if (child == 0) {
+        close(pipefd[0]);
+        (void)dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        int nullfd = open("/dev/null", O_WRONLY);
+        if (nullfd >= 0) { (void)dup2(nullfd, STDERR_FILENO); close(nullfd); }
+        execlp("curl", "curl", "--head", "--location", "--silent", "--show-error",
+               "--fail", "--connect-timeout", "15", "--dump-header", "-",
+               "--output", "/dev/null", url, (char *)NULL);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    char headers[32768];
+    size_t header_used = 0;
+    while (header_used + 1 < sizeof(headers)) {
+        ssize_t n = read(pipefd[0], headers + header_used,
+                         sizeof(headers) - header_used - 1);
+        if (n > 0) header_used += (size_t)n;
+        else if (n == 0) break;
+        else if (errno != EINTR) break;
+    }
+    close(pipefd[0]);
+    headers[header_used] = '\0';
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
+
+    unsigned long long content_length = 0;
+    char *line = headers;
+    while (*line) {
+        char *next = strchr(line, '\n');
+        if (next) *next = '\0';
+        while (*line == ' ' || *line == '\t') ++line;
+        if (strncasecmp(line, "Content-Length:", 15) == 0) {
+            char *value_start = line + 15;
+            while (*value_start == ' ' || *value_start == '\t') ++value_start;
+            char *end = NULL;
+            unsigned long long value = strtoull(value_start, &end, 10);
+            if (end != value_start) content_length = value;
+        }
+        if (!next) break;
+        line = next + 1;
+    }
+    return content_length;
+}
+
 static int download_run_curl(const char *url, const char *destination) {
     int pipefd[2];
     if (pipe(pipefd) != 0) {
@@ -147,6 +238,13 @@ static int download_run_curl(const char *url, const char *destination) {
     int child_done = 0;
     int child_status = 0;
     int cancelled = 0;
+    struct timespec started_at, last_rate_at;
+    unsigned long long last_rate_bytes = 0;
+    (void)clock_gettime(CLOCK_MONOTONIC, &started_at);
+    last_rate_at = started_at;
+    struct stat initial_stat;
+    if (stat(destination, &initial_stat) == 0 && initial_stat.st_size > 0)
+        last_rate_bytes = (unsigned long long)initial_stat.st_size;
 
     while (pipe_open || !child_done) {
         struct pollfd pfds[2] = {
@@ -194,6 +292,28 @@ static int download_run_curl(const char *url, const char *destination) {
                 }
             }
             if (count == 0 || (pfd.revents & POLLHUP)) pipe_open = 0;
+        }
+
+        struct stat current_stat;
+        if (stat(destination, &current_stat) == 0 && current_stat.st_size >= 0) {
+            progress_current_bytes = (unsigned long long)current_stat.st_size;
+            struct timespec now;
+            (void)clock_gettime(CLOCK_MONOTONIC, &now);
+            double elapsed = (double)(now.tv_sec - last_rate_at.tv_sec) +
+                             (double)(now.tv_nsec - last_rate_at.tv_nsec) / 1000000000.0;
+            if (elapsed >= 0.25) {
+                progress_speed_bytes_sec =
+                    (double)(progress_current_bytes - last_rate_bytes) / elapsed;
+                last_rate_bytes = progress_current_bytes;
+                last_rate_at = now;
+            }
+            if (progress_total_bytes > 0) {
+                int byte_percent = (int)((progress_current_bytes * 100ULL) /
+                                         progress_total_bytes);
+                if (byte_percent > 99) byte_percent = 99;
+                if (byte_percent > progress_value) progress_value = byte_percent;
+            }
+            if (elapsed >= 0.25) download_refresh_progress();
         }
 
         if (!child_done) {
@@ -339,6 +459,13 @@ static int download_selected_image(void) {
 
     download_error[0] = '\0';
     progress_value = 0;
+    progress_current_bytes = 0;
+    progress_total_bytes = download_remote_size(edition->image_url);
+    progress_target_bytes = 0;
+    progress_speed_bytes_sec = 0.0;
+    struct stat existing_partial;
+    if (stat(downloaded_image_path, &existing_partial) == 0 && existing_partial.st_size > 0)
+        progress_current_bytes = (unsigned long long)existing_partial.st_size;
     download_refresh_progress();
 
     int curl_result = download_run_curl(edition->image_url, downloaded_image_path);
@@ -362,6 +489,9 @@ static int download_selected_image(void) {
         return -1;
     }
 
+    progress_current_bytes = (unsigned long long)image_stat.st_size;
+    if (progress_total_bytes == 0) progress_total_bytes = progress_current_bytes;
+    progress_speed_bytes_sec = 0.0;
     menus[PAGE_DOWNLOAD].subtitle = "Download complete. Verifying SHA-256...";
     progress_value = 100;
     draw_screen();

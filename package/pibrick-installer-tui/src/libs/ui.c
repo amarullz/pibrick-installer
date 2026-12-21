@@ -29,7 +29,8 @@ static void draw_footer(int rows, int cols) {
 static void draw_menu_item(const Menu *m, int index, int cols, int top) {
     int card_width = cols < 58 ? cols - 4 : 54;
     int card_x = (cols - card_width) / 2 + 1;
-    int row = top + 5 + index * (page == PAGE_WELCOME ? 1 : 3);
+    int row_step = page == PAGE_WELCOME ? 1 : page == PAGE_WIFI ? 2 : 3;
+    int row = top + 5 + index * row_step;
 
     move_to(row, 1);
     printf("\033[2K");
@@ -51,9 +52,9 @@ static void draw_menu_item(const Menu *m, int index, int cols, int top) {
 
 static void redraw_menu_items(Page p, int rows, int cols, int top) {
     Menu *m = &menus[p];
-    int row_step = p == PAGE_WELCOME ? 1 : 3;
+    int row_step = p == PAGE_WELCOME ? 1 : p == PAGE_WIFI ? 2 : 3;
     int first_row = top + 5;
-    int last_row = rows - 4;
+    int last_row = p == PAGE_WIFI ? rows - 2 : rows - 4;
 
     /* Clear the whole menu viewport, including any stale rows from prior paints. */
     for (int row = first_row; row < last_row; ++row) {
@@ -74,12 +75,29 @@ static void draw_menu(Page p, int rows, int cols, int top) {
     center_text(top, cols, m->title, "\033[1;97m");
     center_text(top + 2, cols, m->subtitle, "\033[36m");
 
-    int row_step = p == PAGE_WELCOME ? 1 : 3;
+    int row_step = p == PAGE_WELCOME ? 1 : p == PAGE_WIFI ? 2 : 3;
     for (int i = 0; i < m->count; ++i) {
         int row = top + 5 + i * row_step;
-        if (row >= rows - 4) break;
+        if (row >= (p == PAGE_WIFI ? rows - 2 : rows - 4)) break;
         draw_menu_item(m, i, cols, top);
     }
+}
+
+static void draw_ssid_page(int rows, int cols) {
+    char field[WIFI_SSID_MAX + 8];
+    snprintf(field, sizeof(field), "[ %-32s ]", wifi_ssid_input);
+    center_text(4, cols, menus[PAGE_SSID].title, "\033[1;97m");
+    center_text(6, cols, menus[PAGE_SSID].subtitle, "\033[36m");
+    move_to(rows / 2, 1);
+    printf("\033[2K");
+    center_text(rows / 2, cols, field, "\033[38;5;214;1m");
+    center_text(rows / 2 + 2, cols, "Type network name, then press Enter", "\033[90m");
+}
+
+static void redraw_ssid_field(int rows, int cols) {
+    draw_ssid_page(rows, cols);
+    draw_footer(rows, cols);
+    fflush(stdout);
 }
 
 static void draw_password_page(int rows, int cols) {
@@ -121,6 +139,40 @@ static void draw_summary(int row, int cols) {
     center_text(row + 1, cols, line, "\033[36m");
 }
 
+
+static void draw_progress_details(int rows, int cols) {
+    char left[64];
+    char right[32];
+    unsigned long long current_mb = progress_current_bytes / (1024ULL * 1024ULL);
+    unsigned long long total_mb = progress_total_bytes / (1024ULL * 1024ULL);
+    unsigned long long speed_mb = (unsigned long long)(
+        progress_speed_bytes_sec < 0 ? 0 : progress_speed_bytes_sec) /
+        (1024ULL * 1024ULL);
+
+    if (progress_total_bytes > 0) {
+        snprintf(left, sizeof(left), "%llu / %llu MB", current_mb, total_mb);
+    } else {
+        snprintf(left, sizeof(left), "%llu / -- MB", current_mb);
+    }
+    snprintf(right, sizeof(right), "%llu MB/s", speed_mb);
+
+    /* Match the progress bar's exact width and align the two values to its edges. */
+    int bar_width = cols < 50 ? cols - 8 : 42;
+    int x = (cols - bar_width) / 2 + 1;
+    int inner_width = bar_width - 2;
+    int right_len = (int)strlen(right);
+    int left_width = inner_width - right_len;
+    if (left_width < 1) left_width = 1;
+
+    int stats_row = rows / 2 + 5;
+    move_to(stats_row, 1);
+    printf("\033[2K");
+    /* Align the statistics with the usable area inside the progress bar.
+       The left value starts at the bar's first cell; speed ends at its last. */
+    move_to(stats_row, x + 1);
+    printf("%-*s%s", left_width, left, right);
+}
+
 static void draw_progress(int rows, int cols, const char *label) {
     int bar_width = cols < 50 ? cols - 8 : 42;
     int x = (cols - bar_width) / 2 + 1;
@@ -132,7 +184,9 @@ static void draw_progress(int rows, int cols, const char *label) {
     for (int i = 0; i < bar_width - 2; ++i) printf("%s ", i < filled ? "\033[42m" : "\033[100m");
     printf("\033[0m]");
     snprintf(pct, sizeof(pct), "%d%%", progress_value);
-    center_text(row + 2, cols, pct, "\033[1;97m");
+    /* Keep the percentage on its own line immediately below the bar. */
+    center_text(row + 1, cols, pct, "\033[1;97m");
+    draw_progress_details(rows, cols);
 }
 
 
@@ -150,9 +204,14 @@ static void draw_progress_update(int rows, int cols) {
     }
     printf("\033[0m]");
     snprintf(pct, sizeof(pct), "%d%%", progress_value);
+    /* Redraw the percentage on its own line immediately below the bar. */
+    move_to(row + 1, 1);
+    printf("\033[2K");
+    center_text(row + 1, cols, pct, "\033[1;97m");
+    /* Explicitly preserve the blank separator row. */
     move_to(row + 2, 1);
     printf("\033[2K");
-    center_text(row + 2, cols, pct, "\033[1;97m");
+    draw_progress_details(rows, cols);
     fflush(stdout);
 }
 
@@ -181,13 +240,15 @@ static void draw_screen(void) {
         } else {
             snprintf(download_label, sizeof(download_label), "%s",
                      page == PAGE_FLASH ? "Writing image to selected storage..."
-                                        : "Verifying written image...");
+                                        : "Reading back and comparing image data...");
         }
         const char *label = download_label;
         center_text(5, cols, menus[page].title, "\033[1;97m");
         center_text(7, cols, menus[page].subtitle, "\033[36m");
         draw_progress(rows, cols, label);
         center_text(rows - 4, cols, "Please keep your device powered on", "\033[90m");
+    } else if (page == PAGE_SSID) {
+        draw_ssid_page(rows, cols);
     } else if (page == PAGE_PASSWORD) {
         draw_password_page(rows, cols);
     } else if (page == PAGE_CONNECTING) {

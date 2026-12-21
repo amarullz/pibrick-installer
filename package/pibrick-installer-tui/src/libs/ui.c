@@ -29,11 +29,16 @@ static void draw_footer(int rows, int cols) {
 static void draw_menu_item(const Menu *m, int index, int cols, int top) {
     int card_width = cols < 58 ? cols - 4 : 54;
     int card_x = (cols - card_width) / 2 + 1;
-    int row = top + 5 + index * 3;
+    int row = top + 5 + index * (page == PAGE_WELCOME ? 1 : 3);
 
     move_to(row, 1);
     printf("\033[2K");
     move_to(row, card_x);
+
+    if (page == PAGE_WELCOME && strcmp(m->items[index], "------") == 0) {
+        printf("\033[90m     ------\033[0m");
+        return;
+    }
 
     if (index == m->selected) {
         printf("\033[38;5;214;1m");
@@ -46,6 +51,7 @@ static void draw_menu_item(const Menu *m, int index, int cols, int top) {
 
 static void redraw_menu_items(Page p, int rows, int cols, int top) {
     Menu *m = &menus[p];
+    int row_step = p == PAGE_WELCOME ? 1 : 3;
     int first_row = top + 5;
     int last_row = rows - 4;
 
@@ -57,7 +63,7 @@ static void redraw_menu_items(Page p, int rows, int cols, int top) {
 
     /* Repaint every item at its canonical row. */
     for (int i = 0; i < m->count; ++i) {
-        int row = first_row + i * 3;
+        int row = first_row + i * row_step;
         if (row >= last_row) break;
         draw_menu_item(m, i, cols, top);
     }
@@ -68,8 +74,9 @@ static void draw_menu(Page p, int rows, int cols, int top) {
     center_text(top, cols, m->title, "\033[1;97m");
     center_text(top + 2, cols, m->subtitle, "\033[36m");
 
+    int row_step = p == PAGE_WELCOME ? 1 : 3;
     for (int i = 0; i < m->count; ++i) {
-        int row = top + 5 + i * 3;
+        int row = top + 5 + i * row_step;
         if (row >= rows - 4) break;
         draw_menu_item(m, i, cols, top);
     }
@@ -110,7 +117,7 @@ static void draw_summary(int row, int cols) {
     char line[200];
     snprintf(line, sizeof(line), "Wi-Fi: %s    Release: %s    Edition: %s", wifi_name, release_name, edition_name);
     center_text(row, cols, line, "\033[36m");
-    snprintf(line, sizeof(line), "Target: %s", target_name);
+    snprintf(line, sizeof(line), "Target: %s (%s)", target_name, target_device_path);
     center_text(row + 1, cols, line, "\033[36m");
 }
 
@@ -159,7 +166,14 @@ static void draw_screen(void) {
         fflush(stdout); return;
     }
     draw_header(cols);
-    if (page == PAGE_DOWNLOAD || page == PAGE_FLASH || page == PAGE_VERIFY) {
+    if (ui_loading) {
+        /* Network operations must never leave stale/selectable menu entries
+         * visible. Render a dedicated loading state instead. */
+        center_text(5, cols, menus[page].title, "\033[1;97m");
+        center_text(7, cols, menus[page].subtitle, "\033[36m");
+        center_text(rows / 2, cols, "LOADING...", "\033[38;5;214;1m");
+        center_text(rows / 2 + 2, cols, ui_loading_message, "\033[90m");
+    } else if (page == PAGE_DOWNLOAD || page == PAGE_FLASH || page == PAGE_VERIFY) {
         char download_label[128];
         if (page == PAGE_DOWNLOAD) {
             snprintf(download_label, sizeof(download_label),

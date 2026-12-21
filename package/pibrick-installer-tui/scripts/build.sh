@@ -89,8 +89,9 @@ read -r -a CFLAGS_ARRAY <<< "$CFLAGS_STR"
 read -r -a LDFLAGS_ARRAY <<< "$LDFLAGS_STR"
 read -r -a CPPFLAGS_ARRAY <<< "${CPPFLAGS:-}"
 if [[ "$ARCH" == "native" ]]; then
-    # Host-native builds are intended for keyboard-only development/testing.
-    CPPFLAGS_ARRAY+=("-DPIBRICK_TUI_DISABLE_MOUSE")
+    # Host-native builds use the stable aliases created by scripts/devices.sh.
+    # The aliases resolve to dynamically allocated loop devices.
+    CPPFLAGS_ARRAY+=("-DPIBRICK_TUI_DISABLE_MOUSE" "-DPIBRICK_TUI_NATIVE")
 fi
 
 printf 'Project : %s\n' "$PROJECT_DIR"

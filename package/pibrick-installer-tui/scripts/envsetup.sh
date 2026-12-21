@@ -35,6 +35,16 @@ alias build-native='./scripts/build.sh --native'
 # Run the native standalone build.
 alias run='./build/native/pibrick-installer-tui'
 
+# Simulated eMMC/NVMe devices (loop-backed; requires sudo to start/stop).
+# Each device can be activated or stopped independently.
+alias sim-emmc='sudo "$PIBRICK_TUI_ROOT/scripts/devices.sh" start emmc'
+alias sim-nvme='sudo "$PIBRICK_TUI_ROOT/scripts/devices.sh" start nvme'
+alias sim-both='sudo "$PIBRICK_TUI_ROOT/scripts/devices.sh" start both'
+alias sim-status='"$PIBRICK_TUI_ROOT/scripts/devices.sh" status'
+alias sim-stop='sudo "$PIBRICK_TUI_ROOT/scripts/devices.sh" stop both'
+alias sim-stop-emmc='sudo "$PIBRICK_TUI_ROOT/scripts/devices.sh" stop emmc'
+alias sim-stop-nvme='sudo "$PIBRICK_TUI_ROOT/scripts/devices.sh" stop nvme'
+
 # Deployment helper; pass the SSH destination and optional deploy arguments.
 deploy() {
     "$PIBRICK_TUI_ROOT/scripts/deploy.sh" "$@"
@@ -53,5 +63,6 @@ fi
 
 printf 'piBrick TUI environment loaded: %s\n' "$PIBRICK_TUI_ROOT"
 printf 'Aliases: build, build-arm, build-arm-dynamic, build-native, run, deploy, csrc\n'
+printf 'Device simulator: sim-emmc, sim-nvme, sim-both, sim-status, sim-stop, sim-stop-emmc, sim-stop-nvme\n'
 
 unset _PIBRICK_TUI_ENV_FILE _PIBRICK_TUI_ROOT

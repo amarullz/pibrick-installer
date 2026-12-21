@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +26,40 @@
 #include "libs/ui.c"
 #include "libs/input.c"
 #include "libs/release.c"
+#include "libs/download.c"
+
+/* Run an interactive shell as a child process. Restore the user's terminal
+ * before launching it, then re-enter the TUI terminal mode when it exits. */
+static void launch_terminal_child(void) {
+    pid_t child;
+    int status = 0;
+
+    fflush(stdout);
+    restore_terminal();
+
+    child = fork();
+    if (child == 0) {
+        execlp("bash", "bash", "-i", (char *)NULL);
+        perror("Unable to start bash");
+        _exit(127);
+    }
+
+    if (child < 0) {
+        perror("fork");
+    } else {
+        while (waitpid(child, &status, 0) < 0) {
+            if (errno == EINTR) continue;
+            perror("waitpid");
+            break;
+        }
+    }
+
+    configure_terminal();
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
+    find_mouse();
+#endif
+    draw_screen();
+}
 
 int main(void) {
     (void)setlocale(LC_ALL, "");
@@ -31,6 +67,7 @@ int main(void) {
     signal(SIGTERM, handle_signal);
     configure_terminal();
     atexit(restore_terminal);
+    atexit(download_cleanup_temp);
 #ifndef PIBRICK_TUI_DISABLE_MOUSE
     find_mouse();
     if (mouse_fd < 0) fprintf(stderr, "No relative mouse found in /dev/input; keyboard navigation remains available.\n");
@@ -39,6 +76,40 @@ int main(void) {
     draw_screen();
 
     while (running) {
+        /* Download synchronously after the download page has been painted.
+         * The downloader updates the progress UI while curl is running. */
+        if (page == PAGE_DOWNLOAD && !download_attempted) {
+            download_attempted = 1;
+            progress_value = 0;
+            menus[PAGE_DOWNLOAD].subtitle = "Downloading... Press C to stop.";
+            draw_screen();
+
+            int download_result = download_selected_image();
+            if (download_result == 0) {
+                download_failed = 0;
+                progress_value = 0;
+                page = PAGE_FLASH;
+            } else if (download_result == -2) {
+                download_failed = 0;
+                download_attempted = 0;
+                progress_value = 0;
+                page = PAGE_CONFIRM;
+            } else {
+                download_failed = 1;
+                progress_value = 0;
+                if (download_error[0]) {
+                    char error_message[sizeof(download_error)];
+                    snprintf(error_message, sizeof(error_message), "%s", download_error);
+                    snprintf(download_error, sizeof(download_error),
+                             "%.105s - Enter to retry", error_message);
+                    menus[PAGE_DOWNLOAD].subtitle = download_error;
+                } else {
+                    menus[PAGE_DOWNLOAD].subtitle = "Download failed. Enter to retry, Backspace to return.";
+                }
+            }
+            draw_screen();
+        }
+
         Page old_page = page;
         int old_selected = menus[page].selected;
         int old_progress = progress_value;
@@ -100,12 +171,17 @@ int main(void) {
         }
 #endif
 
+        if (open_terminal_requested) {
+            open_terminal_requested = 0;
+            launch_terminal_child();
+        }
+
         if (result == 0) {
             if (page == PAGE_CONNECTING && ++demo_tick > 8) {
                 open_release_page();
                 demo_tick = 0;
             }
-            if (page == PAGE_DOWNLOAD || page == PAGE_FLASH || page == PAGE_VERIFY) {
+            if (page == PAGE_FLASH || page == PAGE_VERIFY) {
                 progress_value += 2;
                 if (progress_value >= 100) {
                     progress_value = 100;
@@ -129,7 +205,7 @@ int main(void) {
                 fflush(stdout);
             }
         } else if (progress_value != old_progress &&
-                   (page == PAGE_DOWNLOAD || page == PAGE_FLASH || page == PAGE_VERIFY)) {
+                   (page == PAGE_FLASH || page == PAGE_VERIFY)) {
             if (terminal_size(&rows, &cols) == 0 && rows >= 20 && cols >= 50) {
                 draw_progress_update(rows, cols);
             }

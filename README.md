@@ -90,6 +90,68 @@ Host system:
 
 Buildroot version: **2026.11**
 
+## Prepare Environment
+
+Before building piBrick Installer, install the required host packages on Ubuntu or WSL2 Ubuntu.
+
+Buildroot requires a Linux development environment with standard compilation tools, archive utilities, source download tools, and configuration dependencies. The piBrick CM5 kernel build also requires additional kernel development utilities.
+
+### Install system packages
+
+Run:
+
+```bash
+
+sudo apt update
+
+sudo apt install -y \
+    bash \
+    bc \
+    binutils \
+    build-essential \
+    bison \
+    bzip2 \
+    ca-certificates \
+    cpio \
+    curl \
+    device-tree-compiler \
+    diffutils \
+    dosfstools \
+    file \
+    findutils \
+    flex \
+    g++ \
+    gawk \
+    gcc \
+    git \
+    gzip \
+    libelf-dev \
+    libncurses-dev \
+    libssl-dev \
+    make \
+    mtools \
+    patch \
+    perl \
+    python3 \
+    rsync \
+    sed \
+    tar \
+    unzip \
+    wget \
+    which \
+    xz-utils
+```
+
+These packages cover the mandatory Buildroot host requirements and the additional dependencies used by this project. See the [Buildroot System Requirements](https://buildroot.org/downloads/manual/manual.html#requirement) for the upstream dependency list.
+
+### Build environment notes
+
+- Run Buildroot as a normal user. Use `sudo` only when installing system packages.
+- WSL2 Ubuntu is supported.
+- Make sure the project directory is located in the Linux filesystem rather than `/mnt/c/` or another Windows-mounted filesystem. This avoids filesystem permission and performance issues.
+- Ensure sufficient free disk space for Buildroot source downloads, compilation, and generated images.
+- The project uses Buildroot's own host tools for device-tree compilation and FAT32 image generation. These are built or installed into `output/buildroot/host/` and do not need to be installed separately through APT.
+
 ## Buildroot bootstrap
 
 `init.sh` automatically prepares the Buildroot workspace.

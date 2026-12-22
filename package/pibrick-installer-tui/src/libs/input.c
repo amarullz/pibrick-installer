@@ -101,7 +101,10 @@ static void brightness_write(int value, int maximum) {
     if (value < 0) value = 0;
     if (value > maximum) value = maximum;
     length = snprintf(buffer, sizeof(buffer), "%d\n", value);
-    (void)write(fd, buffer, (size_t)length);
+    ssize_t written = write(fd, buffer, (size_t)length);
+    if (written < 0 || written != length) {
+        /* Brightness update failed or was incomplete. */
+    }
     close(fd);
 }
 

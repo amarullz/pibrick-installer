@@ -26,7 +26,63 @@ static WifiNetwork wifi_networks[WIFI_MAX_NETWORKS];
 static int wifi_network_count;
 static char wifi_interface[WIFI_IFACE_MAX];
 static char wifi_selected_ssid[WIFI_SSID_MAX + 1];
+static char wifi_connected_ssid[WIFI_SSID_MAX + 1];
 static char wifi_error[160];
+
+/* Successful credentials are kept only in RAM for this installer session.
+ * This lets the user revisit Wi-Fi settings without re-entering a password,
+ * while avoiding persistent storage of network secrets in the initramfs. */
+#define WIFI_CREDENTIAL_CACHE_MAX 16
+typedef struct {
+    char ssid[WIFI_SSID_MAX + 1];
+    char password[WIFI_PASSWORD_MAX + 1];
+} WifiCredential;
+static WifiCredential wifi_credentials[WIFI_CREDENTIAL_CACHE_MAX];
+static size_t wifi_credential_count;
+static size_t wifi_credential_next;
+
+static void wifi_restore_selected_password(void) {
+    const char *ssid = wifi_selected_ssid;
+    memset(wifi_password, 0, sizeof(wifi_password));
+    wifi_password_len = 0;
+
+    if (!ssid || !*ssid || wifi_selected_security == WIFI_SECURITY_OPEN)
+        return;
+
+    for (size_t i = 0; i < wifi_credential_count; ++i) {
+        if (strcmp(wifi_credentials[i].ssid, ssid) == 0) {
+            snprintf(wifi_password, sizeof(wifi_password), "%s",
+                     wifi_credentials[i].password);
+            wifi_password_len = strlen(wifi_password);
+            return;
+        }
+    }
+}
+
+static void wifi_remember_password(const char *ssid, const char *password) {
+    if (!ssid || !*ssid || !password || !*password) return;
+
+    size_t slot = wifi_credential_count;
+    for (size_t i = 0; i < wifi_credential_count; ++i) {
+        if (strcmp(wifi_credentials[i].ssid, ssid) == 0) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot == wifi_credential_count) {
+        if (wifi_credential_count < WIFI_CREDENTIAL_CACHE_MAX) {
+            ++wifi_credential_count;
+        } else {
+            slot = wifi_credential_next;
+            wifi_credential_next = (wifi_credential_next + 1) % WIFI_CREDENTIAL_CACHE_MAX;
+        }
+    }
+
+    memset(&wifi_credentials[slot], 0, sizeof(wifi_credentials[slot]));
+    snprintf(wifi_credentials[slot].ssid, sizeof(wifi_credentials[slot].ssid), "%s", ssid);
+    snprintf(wifi_credentials[slot].password, sizeof(wifi_credentials[slot].password), "%s", password);
+}
 
 static long long wifi_now_ms(void) {
     struct timespec ts;
@@ -395,6 +451,67 @@ static int wifi_cli_capture(const char *command, char *output, size_t size,
     return wifi_capture(argv, output, size, timeout_ms);
 }
 
+/* Refresh the SSID currently associated by wpa_supplicant.  This is used
+ * both to mark the active network in the list and to make it the default
+ * selection when the Wi-Fi manager is opened again. */
+static void wifi_update_connected_ssid(void) {
+    char status[2048];
+    wifi_connected_ssid[0] = '\0';
+
+    if (wifi_cli_capture("status", status, sizeof(status), 2500) != 0 ||
+        !strstr(status, "wpa_state=COMPLETED"))
+        return;
+
+    char *save = NULL;
+    for (char *line = strtok_r(status, "\r\n", &save);
+         line; line = strtok_r(NULL, "\r\n", &save)) {
+        if (strncmp(line, "ssid=", 5) == 0 && line[5]) {
+            snprintf(wifi_connected_ssid, sizeof(wifi_connected_ssid), "%s", line + 5);
+            return;
+        }
+    }
+}
+
+/* Return true only when wpa_supplicant is already associated with the
+ * selected SSID and a DNS-resolved Internet ping succeeds. In that case,
+ * keep the existing association, address and routes instead of reconnecting. */
+static int wifi_selected_network_is_online(void) {
+    char status[2048];
+    if (!wifi_selected_ssid[0] ||
+        wifi_cli_capture("status", status, sizeof(status), 2500) != 0 ||
+        !strstr(status, "wpa_state=COMPLETED"))
+        return 0;
+
+    int same_ssid = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(status, "\r\n", &save);
+         line; line = strtok_r(NULL, "\r\n", &save)) {
+        if (strncmp(line, "ssid=", 5) == 0 &&
+            strcmp(line + 5, wifi_selected_ssid) == 0) {
+            same_ssid = 1;
+            break;
+        }
+    }
+    if (!same_ssid) return 0;
+
+    char *ping[] = {"ping", "-c", "1", "-W", "3", "google.com", NULL};
+    if (wifi_exec(ping, 5000) == 0) return 1;
+
+    /* Some Buildroot configurations provide BusyBox's applet without the
+     * standalone /bin/ping symlink. */
+    if (access("/bin/busybox", X_OK) == 0) {
+        char *busybox_ping[] = {"/bin/busybox", "ping", "-c", "1", "-W", "3",
+                                "google.com", NULL};
+        if (wifi_exec(busybox_ping, 5000) == 0) return 1;
+    } else if (access("/usr/bin/busybox", X_OK) == 0) {
+        char *busybox_ping[] = {"/usr/bin/busybox", "ping", "-c", "1", "-W", "3",
+                                "google.com", NULL};
+        if (wifi_exec(busybox_ping, 5000) == 0) return 1;
+    }
+
+    return 0;
+}
+
 static WifiSecurity wifi_parse_security(const char *flags) {
     if (strstr(flags, "SAE")) {
         if (strstr(flags, "WPA-PSK") || strstr(flags, "WPA2-PSK"))
@@ -419,8 +536,10 @@ static void wifi_format_network_item(int index) {
                             network->security == WIFI_SECURITY_SAE_ONLY) ? "WPA3" :
                            network->security == WIFI_SECURITY_UNSUPPORTED ? "EAP" : "WPA2";
     static char labels[WIFI_MAX_NETWORKS][160];
-    int used = snprintf(labels[index], sizeof(labels[index]), "%-25.25s %-4s ",
-                        network->ssid, security);
+    int is_connected = wifi_connected_ssid[0] &&
+                       strcmp(network->ssid, wifi_connected_ssid) == 0;
+    int used = snprintf(labels[index], sizeof(labels[index]), "%-23.23s %c %-4s ",
+                        network->ssid, is_connected ? '*' : ' ', security);
     if (used < 0 || (size_t)used >= sizeof(labels[index])) used = 0;
 
     /* Fixed-width four-cell signal meter. Filled cells share one height;
@@ -490,7 +609,9 @@ static int wifi_parse_scan_results(const char *results, WifiNetwork *networks, i
 static int wifi_scan_networks(void) {
     wifi_error[0] = '\0';
     wifi_network_count = 0;
+    wifi_connected_ssid[0] = '\0';
     if (wifi_ensure_supplicant() != 0) goto scan_failed;
+    wifi_update_connected_ssid();
 
     /* A running daemon may still be creating its control socket, or may be
      * completing a scan from the previous refresh.  Treat FAIL-BUSY as an
@@ -545,20 +666,33 @@ static int wifi_scan_networks(void) {
         }
     }
 
-    menus[PAGE_WIFI].count = wifi_network_count + 2;
+    menus[PAGE_WIFI].count = wifi_network_count + 3;
     for (int i = 0; i < wifi_network_count; ++i) wifi_format_network_item(i);
-    menus[PAGE_WIFI].items[wifi_network_count] = "Other network...";
-    menus[PAGE_WIFI].items[wifi_network_count + 1] = "Rescan networks";
-    menus[PAGE_WIFI].selected = 0;
+    menus[PAGE_WIFI].items[wifi_network_count] = "------";
+    menus[PAGE_WIFI].items[wifi_network_count + 1] = "Other network...";
+    menus[PAGE_WIFI].items[wifi_network_count + 2] = "Rescan networks";
+
+    /* Prefer the currently connected SSID; otherwise retain the first
+       discovered network as the default selection. */
+    menus[PAGE_WIFI].selected = wifi_network_count > 0 ? 0 : wifi_network_count + 1;
+    if (wifi_connected_ssid[0]) {
+        for (int i = 0; i < wifi_network_count; ++i) {
+            if (strcmp(wifi_networks[i].ssid, wifi_connected_ssid) == 0) {
+                menus[PAGE_WIFI].selected = i;
+                break;
+            }
+        }
+    }
     menus[PAGE_WIFI].subtitle = wifi_network_count > 0
         ? "Select a wireless network" : "No networks found. Try another scan or enter an SSID.";
     return wifi_network_count;
 
 scan_failed:
-    menus[PAGE_WIFI].count = 2;
-    menus[PAGE_WIFI].items[0] = "Other network...";
-    menus[PAGE_WIFI].items[1] = "Rescan networks";
-    menus[PAGE_WIFI].selected = 0;
+    menus[PAGE_WIFI].count = 3;
+    menus[PAGE_WIFI].items[0] = "------";
+    menus[PAGE_WIFI].items[1] = "Other network...";
+    menus[PAGE_WIFI].items[2] = "Rescan networks";
+    menus[PAGE_WIFI].selected = 1;
     return -1;
 }
 
@@ -871,6 +1005,18 @@ static int wifi_connect_network(void) {
         return -1;
     }
     wifi_disable_power_save();
+
+    /* The Wi-Fi manager may be reopened while this same network is still
+     * connected. If association and Internet access are healthy, continue
+     * immediately without stopping wpa_supplicant, requesting DHCP, or
+     * synchronizing time again. */
+    if (wifi_ensure_supplicant() == 0 && wifi_selected_network_is_online()) {
+        wifi_error[0] = '\0';
+        if (wifi_selected_security != WIFI_SECURITY_OPEN)
+            wifi_remember_password(wifi_selected_ssid, wifi_password);
+        return 0;
+    }
+
     if (wifi_selected_security != WIFI_SECURITY_OPEN &&
         (wifi_password_len < 8 || wifi_password_len > 63)) {
         snprintf(wifi_error, sizeof(wifi_error), "Wi-Fi password must be 8-63 characters");
@@ -969,6 +1115,12 @@ static int wifi_connect_network(void) {
     /* DNS and routing are now configured. Synchronize the clock before the
      * next screen fetches GitHub releases over HTTPS. */
     if (wifi_sync_system_time() != 0) return -1;
+
+    /* Cache credentials only after the complete connection workflow succeeds.
+     * The cache is in-memory and is cleared automatically when the installer
+     * exits or reboots. */
+    if (wifi_selected_security != WIFI_SECURITY_OPEN)
+        wifi_remember_password(wifi_selected_ssid, wifi_password);
 
     return 0;
 }

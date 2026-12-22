@@ -97,6 +97,10 @@ static void perform_system_action(int poweroff) {
     fflush(stderr);
     (void)getchar();
 
+    page = system_action_return_page;
+    system_action_started_ms = 0;
+    system_action_seconds_left = 0;
+    progress_value = 0;
     configure_terminal();
 #ifndef PIBRICK_TUI_DISABLE_MOUSE
     find_mouse();
@@ -128,7 +132,13 @@ int main(void) {
             int wifi_result = wifi_connect_network();
             ui_loading = 0;
             if (wifi_result == 0) {
-                open_release_page();
+                if (terminal_after_wifi) {
+                    terminal_after_wifi = 0;
+                    page = PAGE_WELCOME;
+                    open_terminal_requested = 1;
+                } else {
+                    open_release_page();
+                }
             } else {
                 menus[PAGE_WIFI].subtitle = wifi_last_error();
                 page = PAGE_WIFI;
@@ -233,6 +243,7 @@ int main(void) {
         Page old_page = page;
         int old_selected = menus[page].selected;
         int old_progress = progress_value;
+        int old_system_action_seconds = system_action_seconds_left;
         size_t old_password_len = wifi_password_len;
         size_t old_ssid_len = wifi_ssid_len;
         int rows = 24, cols = 80;
@@ -301,6 +312,22 @@ int main(void) {
         }
 #endif
 
+        /* Update the cancelable reboot/power-off countdown. Input is handled
+         * first, so Esc, Backspace, or a right-click can cancel at the deadline. */
+        if (page == PAGE_SYSTEM_ACTION) {
+            long long elapsed = system_action_now_ms() - system_action_started_ms;
+            if (elapsed < 0) elapsed = 0;
+            if (elapsed >= SYSTEM_ACTION_DURATION_MS) {
+                system_action_seconds_left = 0;
+                draw_screen();
+                usleep(100000);
+                perform_system_action(system_action_poweroff);
+            } else {
+                long long remaining_ms = SYSTEM_ACTION_DURATION_MS - elapsed;
+                system_action_seconds_left = (int)((remaining_ms + 999LL) / 1000LL);
+            }
+        }
+
         if (open_terminal_requested) {
             open_terminal_requested = 0;
             launch_terminal_child();
@@ -309,7 +336,13 @@ int main(void) {
 #ifdef PIBRICK_TUI_NATIVE
         if (result == 0) {
             if (page == PAGE_CONNECTING && ++demo_tick > 8) {
-                open_release_page();
+                if (terminal_after_wifi) {
+                    terminal_after_wifi = 0;
+                    page = PAGE_WELCOME;
+                    open_terminal_requested = 1;
+                } else {
+                    open_release_page();
+                }
                 demo_tick = 0;
             }
         }
@@ -332,6 +365,10 @@ int main(void) {
                 redraw_menu_items(page, rows, cols, top);
                 fflush(stdout);
             }
+        } else if (system_action_seconds_left != old_system_action_seconds &&
+                   page == PAGE_SYSTEM_ACTION) {
+            if (terminal_size(&rows, &cols) == 0 && rows >= 20 && cols >= 50)
+                update_system_action_progress(rows, cols);
         } else if (progress_value != old_progress &&
                    (page == PAGE_FLASH || page == PAGE_VERIFY)) {
             if (terminal_size(&rows, &cols) == 0 && rows >= 20 && cols >= 50) {

@@ -2,7 +2,7 @@
  * Included by installer_tui.c; do not compile this file separately.
  */
 
-#define MAX_ITEMS 12
+#define MAX_ITEMS 13
 #define WIFI_SSID_MAX 32
 #ifndef PIBRICK_TUI_NATIVE
 typedef enum {
@@ -33,7 +33,8 @@ static WifiSecurity wifi_selected_security = WIFI_SECURITY_PSK;
 typedef enum {
     PAGE_WELCOME, PAGE_WIFI, PAGE_SSID, PAGE_PASSWORD, PAGE_CONNECTING,
     PAGE_RELEASE, PAGE_EDITION, PAGE_TARGET, PAGE_CONFIRM,
-    PAGE_DOWNLOAD, PAGE_FLASH, PAGE_VERIFY, PAGE_SUCCESS, PAGE_COUNT
+    PAGE_DOWNLOAD, PAGE_FLASH, PAGE_VERIFY, PAGE_SUCCESS,
+    PAGE_TERMINAL_PROMPT, PAGE_SYSTEM_ACTION, PAGE_COUNT
 } Page;
 
 typedef struct {
@@ -57,6 +58,8 @@ static struct termios original_termios;
 static int terminal_configured;
 static int running = 1;
 static int open_terminal_requested;
+/* Set when the user chose to connect Wi-Fi before opening the shell. */
+static int terminal_after_wifi;
 #ifndef PIBRICK_TUI_DISABLE_MOUSE
 static int mouse_fd = -1;
 static int mouse_delta_y;
@@ -64,6 +67,10 @@ static long long mouse_ignore_until;
 #endif
 static Page page = PAGE_WELCOME;
 static int progress_value;
+static int system_action_poweroff;
+static Page system_action_return_page = PAGE_WELCOME;
+static long long system_action_started_ms;
+static int system_action_seconds_left;
 static unsigned long long progress_current_bytes;
 static unsigned long long progress_total_bytes;
 static unsigned long long progress_target_bytes;
@@ -110,11 +117,12 @@ static int wifi_select_network(int index);
 static void wifi_select_manual(const char *ssid);
 static int wifi_connect_network(void);
 static const char *wifi_last_error(void);
+static void wifi_restore_selected_password(void);
 #endif
 
 static Menu menus[PAGE_COUNT] = {
     [PAGE_WELCOME] = {"Welcome to piBrick OS", "A simple installer for your piBrick device", {"Start installation", "------", "Open Terminal", "------", "Reboot", "Power off"}, 6, 0},
-    [PAGE_WIFI] = {"Connect to Wi-Fi", "Select a wireless network", {"piBrick-Home       WPA2   [||||]", "Workshop           WPA2   [||| ]", "Mobile Hotspot     WPA2   [||  ]", "Other network...", "Rescan networks"}, 5, 0},
+    [PAGE_WIFI] = {"Connect to Wi-Fi", "Select a wireless network", {"piBrick-Home       WPA2   [||||]", "Workshop           WPA2   [||| ]", "Mobile Hotspot     WPA2   [||  ]", "------", "Other network...", "Rescan networks"}, 6, 0},
     [PAGE_SSID] = {"Hidden Wi-Fi network", "Enter the network name (SSID)", {NULL}, 0, 0},
     [PAGE_PASSWORD] = {"Wi-Fi password", "Enter the password for the selected network", {NULL}, 0, 0},
     [PAGE_CONNECTING] = {"Connecting to Wi-Fi", "Please wait while the installer connects", {"Connecting to piBrick-Home..."}, 1, 0},
@@ -125,7 +133,8 @@ static Menu menus[PAGE_COUNT] = {
     [PAGE_DOWNLOAD] = {"Downloading piBrick OS", "Press C to stop the download", {"C  Stop download"}, 1, 0},
     [PAGE_FLASH] = {"Installing piBrick OS", "Writing image to selected storage", {"Do not power off your device"}, 1, 0},
     [PAGE_VERIFY] = {"Verifying installation", "Checking the written image", {"Please wait..."}, 1, 0},
-    [PAGE_SUCCESS] = {"Installation complete!", "piBrick OS has been installed successfully", {"Reboot device", "Power off"}, 2, 0}
+    [PAGE_SUCCESS] = {"Installation complete!", "piBrick OS has been installed successfully", {"Reboot device", "Power off"}, 2, 0},
+    [PAGE_TERMINAL_PROMPT] = {"Open Terminal", "Would you like to connect to Wi-Fi first?", {"Connect to Wi-Fi, then open terminal", "Open terminal without Wi-Fi", "Cancel"}, 3, 0}
 };
 
 /* Implemented in libs/release.c and libs/ui.c. */
@@ -212,22 +221,67 @@ static void open_target_page(void) {
     page = PAGE_TARGET;
 }
 
+/* A reboot or power-off is delayed briefly so the user can cancel it.
+ * The countdown uses CLOCK_MONOTONIC and is independent of wall-clock time. */
+#define SYSTEM_ACTION_DURATION_MS 4000LL
+
+static long long system_action_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static void begin_system_action(int poweroff) {
+    system_action_poweroff = poweroff;
+    system_action_return_page = page;
+    system_action_started_ms = system_action_now_ms();
+    system_action_seconds_left = (int)(SYSTEM_ACTION_DURATION_MS / 1000LL);
+    progress_value = 0;
+    page = PAGE_SYSTEM_ACTION;
+}
+
+static void cancel_system_action(void) {
+    page = system_action_return_page;
+    system_action_started_ms = 0;
+    system_action_seconds_left = 0;
+    progress_value = 0;
+}
+
 /* Application workflow */
 static void next_page(void) {
     switch (page) {
         case PAGE_WELCOME:
             switch (menus[PAGE_WELCOME].selected) {
                 case 0: open_wifi_page(); break;       /* Start installation */
-                case 2: open_terminal_requested = 1; break; /* Open an interactive child shell */
-                case 4: perform_system_action(0); break; /* Reboot */
-                case 5: perform_system_action(1); break; /* Power off */
+                case 2: menus[PAGE_TERMINAL_PROMPT].selected = 0; page = PAGE_TERMINAL_PROMPT; break;
+                case 4: begin_system_action(0); break; /* Reboot */
+                case 5: begin_system_action(1); break; /* Power off */
                 default: break;                        /* Separators are not actions */
             }
             break;
+        case PAGE_TERMINAL_PROMPT:
+            if (menus[PAGE_TERMINAL_PROMPT].selected == 0) {
+                terminal_after_wifi = 1;
+                open_wifi_page();
+            } else if (menus[PAGE_TERMINAL_PROMPT].selected == 1) {
+                terminal_after_wifi = 0;
+                page = PAGE_WELCOME;
+                open_terminal_requested = 1;
+            } else {
+                page = PAGE_WELCOME;
+            }
+            break;
         case PAGE_WIFI:
+            /* The visual separator is a layout item, never an action. */
+            if (menus[PAGE_WIFI].selected >= 0 &&
+                menus[PAGE_WIFI].selected < menus[PAGE_WIFI].count &&
+                strcmp(menus[PAGE_WIFI].items[menus[PAGE_WIFI].selected], "------") == 0)
+                break;
 #ifdef PIBRICK_TUI_NATIVE
-            if (menus[PAGE_WIFI].selected == 4) break;
-            wifi_name = menus[PAGE_WIFI].selected == 1 ? "Workshop" : menus[PAGE_WIFI].selected == 2 ? "Mobile Hotspot" : menus[PAGE_WIFI].selected == 3 ? "Other network" : "piBrick-Home";
+            if (menus[PAGE_WIFI].selected == menus[PAGE_WIFI].count - 1) break;
+            wifi_name = menus[PAGE_WIFI].selected == 1 ? "Workshop" :
+                        menus[PAGE_WIFI].selected == 2 ? "Mobile Hotspot" :
+                        menus[PAGE_WIFI].selected == 4 ? "Other network" : "piBrick-Home";
             wifi_manual_entry = 0;
 #else
             if (menus[PAGE_WIFI].selected == menus[PAGE_WIFI].count - 1) {
@@ -254,8 +308,7 @@ static void next_page(void) {
                 draw_screen();
                 break;
             }
-            memset(wifi_password, 0, sizeof(wifi_password));
-            wifi_password_len = 0;
+            wifi_restore_selected_password();
             if (wifi_selected_security == WIFI_SECURITY_OPEN) {
                 page = PAGE_CONNECTING;
                 wifi_connection_attempted = 0;
@@ -271,11 +324,12 @@ static void next_page(void) {
             if (wifi_ssid_len > 0) {
 #ifndef PIBRICK_TUI_NATIVE
                 wifi_select_manual(wifi_ssid_input);
+                wifi_restore_selected_password();
 #else
                 wifi_name = wifi_ssid_input;
-#endif
                 memset(wifi_password, 0, sizeof(wifi_password));
                 wifi_password_len = 0;
+#endif
                 page = PAGE_PASSWORD;
             }
             break;
@@ -417,9 +471,9 @@ static void next_page(void) {
             break;
         case PAGE_SUCCESS:
             if (menus[PAGE_SUCCESS].selected == 0)
-                perform_system_action(0); /* Reboot */
+                begin_system_action(0); /* Reboot */
             else if (menus[PAGE_SUCCESS].selected == 1)
-                perform_system_action(1); /* Power off */
+                begin_system_action(1); /* Power off */
             break;
         default: break;
     }
@@ -427,7 +481,9 @@ static void next_page(void) {
 
 static void back_page(void) {
     switch (page) {
-        case PAGE_WIFI: page = PAGE_WELCOME; break;
+        case PAGE_TERMINAL_PROMPT: page = PAGE_WELCOME; break;
+        case PAGE_SYSTEM_ACTION: cancel_system_action(); break;
+        case PAGE_WIFI: terminal_after_wifi = 0; page = PAGE_WELCOME; break;
         case PAGE_SSID: page = PAGE_WIFI; break;
         case PAGE_PASSWORD: page = wifi_manual_entry ? PAGE_SSID : PAGE_WIFI; break;
         case PAGE_CONNECTING: page = PAGE_PASSWORD; break;
@@ -450,7 +506,8 @@ static void move_selection(int direction) {
     int next = m->selected;
     for (int attempt = 0; attempt < m->count; ++attempt) {
         next = (next + direction + m->count) % m->count;
-        if (page == PAGE_WELCOME && strcmp(m->items[next], "------") == 0)
+        if ((page == PAGE_WELCOME || page == PAGE_WIFI) &&
+            m->items[next] && strcmp(m->items[next], "------") == 0)
             continue;
         if (page != PAGE_EDITION || release_editions[next].available) {
             m->selected = next;

@@ -30,14 +30,15 @@ static void draw_menu_item(const Menu *m, int index, int cols, int top) {
     int card_width = cols < 58 ? cols - 4 : 54;
     int card_x = (cols - card_width) / 2 + 1;
     int row_step = page == PAGE_WELCOME ? 1 : page == PAGE_WIFI ? 2 : 3;
-    int row = top + 5 + index * row_step;
+    int row = top + (page == PAGE_CONFIRM ? 7 : 5) + index * row_step;
 
     move_to(row, 1);
     printf("\033[2K");
     move_to(row, card_x);
 
-    if (page == PAGE_WELCOME && strcmp(m->items[index], "------") == 0) {
-        printf("\033[90m     ------\033[0m");
+    if ((page == PAGE_WELCOME || page == PAGE_WIFI) &&
+        m->items[index] && strcmp(m->items[index], "------") == 0) {
+        printf("\033[90m     --------------------\033[0m");
         return;
     }
 
@@ -62,16 +63,11 @@ static void draw_menu_item(const Menu *m, int index, int cols, int top) {
 static void redraw_menu_items(Page p, int rows, int cols, int top) {
     Menu *m = &menus[p];
     int row_step = p == PAGE_WELCOME ? 1 : p == PAGE_WIFI ? 2 : 3;
-    int first_row = top + 5;
+    int first_row = top + (p == PAGE_CONFIRM ? 7 : 5);
     int last_row = p == PAGE_WIFI ? rows - 2 : rows - 4;
 
-    /* Clear the whole menu viewport, including any stale rows from prior paints. */
-    for (int row = first_row; row < last_row; ++row) {
-        move_to(row, 1);
-        printf("\033[2K");
-    }
-
-    /* Repaint every item at its canonical row. */
+    /* Repaint only the menu rows. Other page content (such as the Ready to
+       install summary below the menu) must remain visible while selection moves. */
     for (int i = 0; i < m->count; ++i) {
         int row = first_row + i * row_step;
         if (row >= last_row) break;
@@ -86,7 +82,7 @@ static void draw_menu(Page p, int rows, int cols, int top) {
 
     int row_step = p == PAGE_WELCOME ? 1 : p == PAGE_WIFI ? 2 : 3;
     for (int i = 0; i < m->count; ++i) {
-        int row = top + 5 + i * row_step;
+        int row = top + (p == PAGE_CONFIRM ? 7 : 5) + i * row_step;
         if (row >= (p == PAGE_WIFI ? rows - 2 : rows - 4)) break;
         draw_menu_item(m, i, cols, top);
     }
@@ -141,11 +137,28 @@ static void redraw_password_field(int rows, int cols) {
 }
 
 static void draw_summary(int row, int cols) {
-    char line[200];
-    snprintf(line, sizeof(line), "Wi-Fi: %s    Release: %s    Edition: %s", wifi_name, release_name, edition_name);
-    center_text(row, cols, line, "\033[36m");
-    snprintf(line, sizeof(line), "Target: %s (%s)", target_name, target_device_path);
-    center_text(row + 1, cols, line, "\033[36m");
+    char line[256];
+    int left = (cols - 60) / 2 + 1;
+    if (left < 2) left = 2;
+
+    const char *labels[] = {"Wi-Fi", "Release", "Edition", "Target"};
+    const char *values[] = {wifi_name, release_name, edition_name, NULL};
+    for (int i = 0; i < 4; ++i) {
+        if (i == 3)
+            snprintf(line, sizeof(line), "%s: %s (%s)", labels[i], target_name,
+                     target_device_path);
+        else
+            snprintf(line, sizeof(line), "%s: %s", labels[i], values[i]);
+        move_to(row + i, left);
+        printf("\033[2K\033[36m%s\033[0m", line);
+    }
+}
+
+static void draw_target_caution(int cols) {
+    /* Keep the warning immediately below the subtitle, centered and visually
+       separate from the selection menu and installation summary. */
+    center_text(8, cols, "CAUTION: The selected target will be erased.", "\033[33;1m");
+    center_text(9, cols, "All existing data will be permanently lost.", "\033[33;1m");
 }
 
 
@@ -224,6 +237,31 @@ static void draw_progress_update(int rows, int cols) {
     fflush(stdout);
 }
 
+static void draw_system_action_progress(int rows, int cols) {
+    char message[96];
+    int seconds = system_action_seconds_left;
+    const char *verb = system_action_poweroff ? "Powering off" : "Rebooting";
+    const char *unit = seconds == 1 ? "second" : "seconds";
+
+    snprintf(message, sizeof(message), "%s in %d %s...", verb, seconds, unit);
+    center_text(5, cols, system_action_poweroff ? "Power off" : "Reboot", "\033[1;97m");
+    center_text(rows / 2 + 1, cols, message, "\033[1;36m");
+    center_text(rows / 2 + 4, cols, "Press Back to cancel", "\033[90m");
+}
+
+static void update_system_action_progress(int rows, int cols) {
+    char message[96];
+    int seconds = system_action_seconds_left;
+    const char *verb = system_action_poweroff ? "Powering off" : "Rebooting";
+    const char *unit = seconds == 1 ? "second" : "seconds";
+
+    snprintf(message, sizeof(message), "%s in %d %s...", verb, seconds, unit);
+    move_to(rows / 2 + 1, 1);
+    printf("\033[2K");
+    center_text(rows / 2 + 1, cols, message, "\033[1;36m");
+    fflush(stdout);
+}
+
 static void draw_screen(void) {
     int rows = 24, cols = 80;
     terminal_size(&rows, &cols);
@@ -241,6 +279,8 @@ static void draw_screen(void) {
         center_text(7, cols, menus[page].subtitle, "\033[36m");
         center_text(rows / 2, cols, "LOADING...", "\033[38;5;214;1m");
         center_text(rows / 2 + 2, cols, ui_loading_message, "\033[90m");
+    } else if (page == PAGE_SYSTEM_ACTION) {
+        draw_system_action_progress(rows, cols);
     } else if (page == PAGE_DOWNLOAD || page == PAGE_FLASH || page == PAGE_VERIFY) {
         char download_label[128];
         if (page == PAGE_DOWNLOAD) {
@@ -265,7 +305,10 @@ static void draw_screen(void) {
         center_text(rows - 4, cols, "Connecting...", "\033[36m");
     } else {
         draw_menu(page, rows, cols, 4);
-        if (page == PAGE_CONFIRM) draw_summary(rows - 7, cols);
+        if (page == PAGE_CONFIRM) {
+            draw_summary(rows - 8, cols);
+            draw_target_caution(cols);
+        }
         if (page == PAGE_SUCCESS) center_text(rows - 4, cols, "Your device is ready to use.", "\033[32m");
     }
     draw_footer(rows, cols);

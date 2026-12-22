@@ -77,6 +77,7 @@ static unsigned long long progress_target_bytes;
 static double progress_speed_bytes_sec;
 /* Suppress menu rendering while synchronous online operations are running. */
 static int ui_loading;
+static int help_open;
 static const char *ui_loading_message = "Please wait...";
 static int demo_tick;
 static const char *wifi_name = "piBrick-Home";

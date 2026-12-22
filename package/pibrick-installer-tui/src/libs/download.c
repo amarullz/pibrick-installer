@@ -7,6 +7,7 @@
  */
 
 #include <ctype.h>
+#include <strings.h>
 #include <poll.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -104,8 +105,121 @@ static int download_confirm_cancel(pid_t child) {
 }
 
 
+static unsigned long long download_parse_content_range(const char *headers) {
+    const char *line = headers;
+    unsigned long long range_total = 0;
+    unsigned long long content_length = 0;
+    int final_status = 0;
+
+    while (*line) {
+        const char *line_end = strstr(line, "\n");
+        size_t line_length = line_end ? (size_t)(line_end - line) : strlen(line);
+        while (line_length > 0 && (line[line_length - 1] == '\r' ||
+                                   line[line_length - 1] == '\n'))
+            --line_length;
+
+        if (line_length >= 5 && strncasecmp(line, "HTTP/", 5) == 0) {
+            const char *space = memchr(line, ' ', line_length);
+            final_status = space ? atoi(space + 1) : 0;
+        } else if (line_length >= 14 &&
+                   strncasecmp(line, "Content-Range:", 14) == 0) {
+            const char *slash = memchr(line, '/', line_length);
+            if (slash && (size_t)(line + line_length - slash) > 1 && slash[1] != '*') {
+                char number[32];
+                size_t n = (size_t)(line + line_length - (slash + 1));
+                if (n >= sizeof(number)) n = sizeof(number) - 1;
+                memcpy(number, slash + 1, n);
+                number[n] = '\0';
+                char *end = NULL;
+                unsigned long long value = strtoull(number, &end, 10);
+                if (end != number && value > 0) range_total = value;
+            }
+        } else if (line_length >= 15 &&
+                   strncasecmp(line, "Content-Length:", 15) == 0) {
+            const char *value_start = line + 15;
+            while (value_start < line + line_length &&
+                   (*value_start == ' ' || *value_start == '\t'))
+                ++value_start;
+            char number[32];
+            size_t n = (size_t)(line + line_length - value_start);
+            if (n >= sizeof(number)) n = sizeof(number) - 1;
+            memcpy(number, value_start, n);
+            number[n] = '\0';
+            char *end = NULL;
+            unsigned long long value = strtoull(number, &end, 10);
+            if (end != number && value > 0) content_length = value;
+        }
+
+        if (!line_end) break;
+        line = line_end + 1;
+    }
+
+    if (range_total > 0) return range_total;
+    /* Some servers ignore Range. In that case the final 200 Content-Length
+     * still describes the complete object (the request is size-limited). */
+    if (final_status == 200 && content_length > 0) return content_length;
+    return 0;
+}
+
 static unsigned long long download_remote_size(const char *url) {
+    /* First try a one-byte range request. Unlike HEAD, this works with many
+     * CDNs that do not implement HEAD or omit its Content-Length. The
+     * max-filesize guard prevents downloading the whole image if Range is
+     * ignored by the server. */
     int pipefd[2];
+    if (pipe(pipefd) == 0) {
+        pid_t child = fork();
+        if (child == 0) {
+            close(pipefd[0]);
+            (void)dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+            int nullfd = open("/dev/null", O_WRONLY);
+            if (nullfd >= 0) {
+                (void)dup2(nullfd, STDERR_FILENO);
+                close(nullfd);
+            }
+            execlp("curl", "curl", "--range", "0-0", "--location",
+                   "--silent", "--show-error", "--connect-timeout", "5",
+                   "--max-time", "8", "--max-filesize", "1",
+                   "--dump-header", "-", "--output", "/dev/null",
+                   url, (char *)NULL);
+            _exit(127);
+        }
+        if (child > 0) {
+            close(pipefd[1]);
+            char headers[16384];
+            size_t used = 0;
+            for (;;) {
+                char chunk[1024];
+                ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+                if (n > 0) {
+                    size_t copy = (size_t)n;
+                    if (copy > sizeof(headers) - 1 - used)
+                        copy = sizeof(headers) - 1 - used;
+                    if (copy > 0) {
+                        memcpy(headers + used, chunk, copy);
+                        used += copy;
+                    }
+                } else if (n == 0) {
+                    break;
+                } else if (errno != EINTR) {
+                    break;
+                }
+            }
+            close(pipefd[0]);
+            headers[used] = '\0';
+
+            int status = 0;
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
+            unsigned long long size = download_parse_content_range(headers);
+            if (size > 0) return size;
+        } else {
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
+    }
+
+    /* Fall back to HEAD for servers where the range request is unavailable. */
     if (pipe(pipefd) != 0) return 0;
 
     pid_t child = fork();
@@ -124,8 +238,6 @@ static unsigned long long download_remote_size(const char *url) {
             (void)dup2(nullfd, STDERR_FILENO);
             close(nullfd);
         }
-        /* This is only a progress estimate. Bound the metadata request and
-         * let the real download start even when the CDN omits Content-Length. */
         execlp("curl", "curl", "--head", "--location", "--silent", "--show-error",
                "--fail", "--connect-timeout", "5", "--max-time", "8",
                "--output", "/dev/null", "--write-out", "%{remote_filesize}",

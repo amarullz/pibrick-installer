@@ -63,6 +63,10 @@ uart_2ndstage=1
 
 [all]
 kernel=Image
+
+gpio=13=ip
+gpio=12,19=op,dh
+
 device_tree=bcm2712-rpi-cm5-cm5io.dtb
 initramfs rootfs.cpio.gz followkernel
 dtoverlay=pibrick-installer

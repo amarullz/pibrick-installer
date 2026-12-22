@@ -17,13 +17,115 @@ static void draw_header(int width) {
 }
 
 static void draw_footer(int rows, int cols) {
-    move_to(rows - 1, 1);
-    printf("\033[90m");
-    for (int i = 0; i < cols - 1; ++i) putchar('-');
+    static const char *brand = "piBrick Installer";
+    static const char *help_hint = " TAB Info";
+    int brand_len = (int)strlen(brand);
+    int hint_len = (int)strlen(help_hint);
 
-    /* Keep footer text short and avoid writing into the terminal's final
-       column, which can trigger automatic wrapping on some consoles. */
-    center_text(rows, cols, "piBrick OS Installer", "\033[90m");
+    /* Never write into the terminal's final column: some consoles wrap as
+       soon as that cell is touched, even when the cursor is at the edge. */
+    move_to(rows - 1, 1);
+    printf("\033[2K\033[90m");
+    for (int i = 0; i < cols - 1; ++i) printf("─");
+
+    move_to(rows, 1);
+    printf("\033[2K\033[90m%s", help_hint);
+    if (cols > brand_len + 2) {
+        int brand_col = cols - brand_len - 1;
+        if (brand_col > hint_len + 2) {
+            move_to(rows, brand_col);
+            printf("%s", brand);
+        }
+    }
+    printf("\033[0m");
+}
+
+static void draw_help_popup(int rows, int cols) {
+    enum { HELP_WIDTH = 58, HELP_HEIGHT = 11 };
+    static const struct {
+        const char *key;
+        const char *description;
+    } shortcuts[] = {
+        {"Trackpad", "Navigate menu items"},
+        {"Back", "Go back to the previous page"},
+        {"Enter/Center", "Select the highlighted item"},
+        {"Wheel", "Adjust display brightness"}
+    };
+
+    /* Keep the popup inside the terminal. Never write to its final column. */
+    int width = HELP_WIDTH;
+    if (width > cols - 2) width = cols - 2;
+    if (width < 20 || rows < HELP_HEIGHT + 2) return;
+
+    int height = HELP_HEIGHT;
+    int left = (cols - width) / 2 + 1;
+    int top = (rows - height) / 2 + 1;
+    int inner = width - 2;
+    if (inner < 1) return;
+
+    char line[HELP_WIDTH + 1];
+    const char *title = "piBrick Installer Help";
+    int title_len = (int)strlen(title);
+    if (title_len > inner) title_len = inner;
+
+    /* Unicode box-drawing characters provide a clean border without +-|. */
+    move_to(top, left);
+    printf("\033[1;36m┌");
+    for (int i = 0; i < inner; ++i) printf("─");
+    printf("┐\033[0m");
+
+    memset(line, ' ', (size_t)inner);
+    memcpy(line + (inner - title_len) / 2, title, (size_t)title_len);
+    line[inner] = '\0';
+    move_to(top + 1, left);
+    printf("\033[1;36m│\033[1;97m%s\033[1;36m│\033[0m", line);
+
+    /* Separator directly below the title. Keep one cell of padding inside
+       both vertical borders on every text row. */
+    move_to(top + 2, left);
+    printf("\033[1;36m├");
+    for (int i = 0; i < inner; ++i) printf("─");
+    printf("┤\033[0m");
+
+    for (int i = 0; i < 4 && i + 3 < height - 1; ++i) {
+        char content[HELP_WIDTH + 1];
+        int key_width = 14;
+        int desc_width = inner - key_width - 3;
+        if (desc_width < 0) desc_width = 0;
+        snprintf(content, sizeof(content), " %-*.*s %-*.*s ",
+                 key_width, key_width, shortcuts[i].key,
+                 desc_width, desc_width, shortcuts[i].description);
+        content[inner] = '\0';
+        move_to(top + 3 + i, left);
+        printf("\033[1;36m│\033[97m%s\033[1;36m│\033[0m", content);
+    }
+
+    /* Blank separator followed by the program copyright and license. */
+    if (height >= 9) {
+        memset(line, ' ', (size_t)inner);
+        line[inner] = '\0';
+        move_to(top + 7, left);
+        printf("\033[1;36m│\033[97m%s\033[1;36m│\033[0m", line);
+
+        const char *about[] = {
+            "piBrick Installer (c) 2026 - pibrick.net",
+            "Licensed under the GNU General Public License v3.0"
+        };
+        for (int i = 0; i < 2; ++i) {
+            memset(line, ' ', (size_t)inner);
+            int text_width = inner - 2;
+            if (text_width < 0) text_width = 0;
+            snprintf(line, sizeof(line), " %-*.*s ", text_width, text_width, about[i]);
+            line[inner] = '\0';
+            move_to(top + 8 + i, left);
+            printf("\033[1;36m│\033[97m%s\033[1;36m│\033[0m", line);
+        }
+    }
+
+    move_to(top + height - 1, left);
+    printf("\033[1;36m└");
+    for (int i = 0; i < inner; ++i) printf("─");
+    printf("┘\033[0m");
 }
 
 static void draw_menu_item(const Menu *m, int index, int cols, int top) {
@@ -38,7 +140,7 @@ static void draw_menu_item(const Menu *m, int index, int cols, int top) {
 
     if ((page == PAGE_WELCOME || page == PAGE_WIFI) &&
         m->items[index] && strcmp(m->items[index], "------") == 0) {
-        printf("\033[90m     --------------------\033[0m");
+        printf("\033[90m     ────────────────────\033[0m");
         return;
     }
 
@@ -102,6 +204,7 @@ static void draw_ssid_page(int rows, int cols) {
 static void redraw_ssid_field(int rows, int cols) {
     draw_ssid_page(rows, cols);
     draw_footer(rows, cols);
+    if (help_open) draw_help_popup(rows, cols);
     fflush(stdout);
 }
 
@@ -133,6 +236,7 @@ static void draw_password_page(int rows, int cols) {
 static void redraw_password_field(int rows, int cols) {
     draw_password_page(rows, cols);
     draw_footer(rows, cols);
+    if (help_open) draw_help_popup(rows, cols);
     fflush(stdout);
 }
 
@@ -312,6 +416,7 @@ static void draw_screen(void) {
         if (page == PAGE_SUCCESS) center_text(rows - 4, cols, "Your device is ready to use.", "\033[32m");
     }
     draw_footer(rows, cols);
+    if (help_open) draw_help_popup(rows, cols);
     fflush(stdout);
 }
 

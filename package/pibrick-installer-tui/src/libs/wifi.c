@@ -20,6 +20,8 @@ typedef struct {
     char ssid[WIFI_SSID_MAX + 1];
     WifiSecurity security;
     int signal_dbm;
+    int has_2ghz;
+    int has_5ghz;
 } WifiNetwork;
 
 static WifiNetwork wifi_networks[WIFI_MAX_NETWORKS];
@@ -467,7 +469,6 @@ static void wifi_update_connected_ssid(void) {
          line; line = strtok_r(NULL, "\r\n", &save)) {
         if (strncmp(line, "ssid=", 5) == 0 && line[5]) {
             snprintf(wifi_connected_ssid, sizeof(wifi_connected_ssid), "%s", line + 5);
-            return;
         }
     }
 }
@@ -560,14 +561,34 @@ static void wifi_format_network_item(int index) {
     static char labels[WIFI_MAX_NETWORKS][160];
     int is_connected = wifi_connected_ssid[0] &&
                        strcmp(network->ssid, wifi_connected_ssid) == 0;
+
+    /* Group dual-band SSIDs into one row. The label describes the bands
+     * observed for this SSID: cyan 2.4G-only, orange 5G-only, green dual-band. */
+    const char *band_label;
+    const char *band_color;
+    if (network->has_2ghz && network->has_5ghz) {
+        band_label = "5G";
+        band_color = "32";
+    } else if (network->has_5ghz) {
+        band_label = "5G";
+        band_color = "38;5;208";
+    } else {
+        band_label = "2G";
+        band_color = "36";
+    }
+
     int used = snprintf(labels[index], sizeof(labels[index]), "%-23.23s %c %-4s ",
                         network->ssid, is_connected ? '*' : ' ', security);
-    if (used < 0 || (size_t)used >= sizeof(labels[index])) used = 0;
+    if (used < 0 || (size_t)used >= sizeof(labels[index])) return;
+    int written = snprintf(labels[index] + used, sizeof(labels[index]) - (size_t)used,
+                           "\033[%sm%s\033[0m ", band_color, band_label);
+    if (written < 0 || (size_t)written >= sizeof(labels[index]) - (size_t)used) return;
+    used += written;
 
     /* Fixed-width four-cell signal meter. Filled cells share one height;
        color communicates quality and dim dots preserve the meter width. */
-    int written = snprintf(labels[index] + used, sizeof(labels[index]) - (size_t)used,
-                           "\033[%sm", active_color);
+    written = snprintf(labels[index] + used, sizeof(labels[index]) - (size_t)used,
+                       "\033[%sm", active_color);
     if (written < 0 || (size_t)written >= sizeof(labels[index]) - (size_t)used)
         return;
     used += written;
@@ -602,24 +623,45 @@ static int wifi_parse_scan_results(const char *results, WifiNetwork *networks, i
     if (!line) return 0;
     ++line;
     int count = 0;
-    while (*line && count < capacity) {
+    while (*line) {
         char *next = strchr(line, '\n');
         if (next) *next = '\0';
         char *save = NULL;
         (void)strtok_r(line, "\t", &save); /* BSSID */
-        (void)strtok_r(NULL, "\t", &save); /* frequency */
+        char *frequency = strtok_r(NULL, "\t", &save);
         char *signal = strtok_r(NULL, "\t", &save);
         char *flags = strtok_r(NULL, "\t", &save);
         char *ssid = strtok_r(NULL, "\t", &save);
-        if (ssid && *ssid && flags && signal) {
-            int duplicate = 0;
-            for (int i = 0; i < count; ++i)
-                if (strcmp(networks[i].ssid, ssid) == 0) duplicate = 1;
-            if (!duplicate) {
-                snprintf(networks[count].ssid, sizeof(networks[count].ssid), "%s", ssid);
-                networks[count].security = wifi_parse_security(flags);
-                networks[count].signal_dbm = atoi(signal);
-                ++count;
+        if (ssid && *ssid && flags && signal && frequency) {
+            int frequency_mhz = atoi(frequency);
+            int is_5ghz = frequency_mhz >= 5000;
+            int duplicate = -1;
+
+            /* One row per SSID. Aggregate the bands advertised by every
+             * BSSID, while retaining the strongest signal/security details. */
+            for (int i = 0; i < count; ++i) {
+                if (strcmp(networks[i].ssid, ssid) == 0) {
+                    duplicate = i;
+                    break;
+                }
+            }
+
+            if (duplicate >= 0) {
+                WifiNetwork *network = &networks[duplicate];
+                if (is_5ghz) network->has_5ghz = 1;
+                else network->has_2ghz = 1;
+                if (atoi(signal) > network->signal_dbm) {
+                    network->signal_dbm = atoi(signal);
+                    network->security = wifi_parse_security(flags);
+                }
+            } else if (count < capacity) {
+                WifiNetwork *network = &networks[count++];
+                memset(network, 0, sizeof(*network));
+                snprintf(network->ssid, sizeof(network->ssid), "%s", ssid);
+                network->security = wifi_parse_security(flags);
+                network->signal_dbm = atoi(signal);
+                network->has_5ghz = is_5ghz;
+                network->has_2ghz = !is_5ghz;
             }
         }
         if (!next) break;
@@ -959,14 +1001,28 @@ static int wifi_apply_dhcp_lease(const char *dhcp_output) {
  * install an ntpd symlink.
  */
 static int wifi_sync_system_time(void) {
+    static const char *ntp_servers[] = {
+        "pool.ntp.org",
+        "0.pool.ntp.org",
+        "1.pool.ntp.org",
+        "2.pool.ntp.org",
+        "3.pool.ntp.org",
+        "time.cloudflare.com",
+        "time.google.com"
+    };
     static const char *ntpd_paths[] = {
         "/usr/sbin/ntpd", "/sbin/ntpd", "/usr/bin/ntpd", "/bin/ntpd"
     };
-    char *ntpd_argv[] = {"ntpd", "-n", "-q", "-p", "pool.ntp.org", NULL};
-    char *busybox_argv[] = {"/bin/busybox", "ntpd", "-n", "-q", "-p", "pool.ntp.org", NULL};
-    char *usr_busybox_argv[] = {"/usr/bin/busybox", "ntpd", "-n", "-q", "-p", "pool.ntp.org", NULL};
-    int have_ntpd = 0;
 
+    char *ntpd_argv[] = {"ntpd", "-n", "-q", "-p", NULL, NULL};
+    char *busybox_argv[] = {
+        "/bin/busybox", "ntpd", "-n", "-q", "-p", NULL, NULL
+    };
+    char *usr_busybox_argv[] = {
+        "/usr/bin/busybox", "ntpd", "-n", "-q", "-p", NULL, NULL
+    };
+
+    int have_ntpd = 0;
     for (size_t i = 0; i < sizeof(ntpd_paths) / sizeof(ntpd_paths[0]); ++i) {
         if (access(ntpd_paths[i], X_OK) == 0) {
             ntpd_argv[0] = (char *)ntpd_paths[i];
@@ -975,33 +1031,52 @@ static int wifi_sync_system_time(void) {
         }
     }
 
-    int result;
+    char *const *ntpd_command = NULL;
     if (have_ntpd) {
-        result = wifi_exec(ntpd_argv, 8000);
+        ntpd_command = ntpd_argv;
     } else if (access("/bin/busybox", X_OK) == 0) {
-        result = wifi_exec(busybox_argv, 8000);
+        ntpd_command = busybox_argv;
     } else if (access("/usr/bin/busybox", X_OK) == 0) {
-        result = wifi_exec(usr_busybox_argv, 8000);
+        ntpd_command = usr_busybox_argv;
     } else {
         snprintf(wifi_error, sizeof(wifi_error),
                  "Wi-Fi connected, but NTP client is missing (enable BusyBox NTPD)");
         return -1;
     }
 
-    /* Do not proceed to GitHub HTTPS with an obviously unset system clock. */
-    time_t now = time(NULL);
-    if (result != 0 || now < (time_t)1704067200) { /* 2024-01-01 UTC */
-        if (result == -2) {
-            snprintf(wifi_error, sizeof(wifi_error),
-                     "Wi-Fi connected, but time sync timed out; check NTP access");
-        } else {
-            snprintf(wifi_error, sizeof(wifi_error),
-                     "Wi-Fi connected, but time sync failed; check NTP/UDP 123");
-        }
-        return -1;
-    }
+    /* Try several independent NTP providers. Each attempt is bounded so one
+     * unreachable server cannot prevent trying the remaining servers. Keep
+     * cycling through the providers until the system clock is synchronized. */
+    const time_t minimum_valid_time = (time_t)1704067200; /* 2024-01-01 UTC */
+    const int server_timeout_ms = 6000;
 
-    return 0;
+    for (;;) {
+        for (size_t i = 0;
+             i < sizeof(ntp_servers) / sizeof(ntp_servers[0]); ++i) {
+            if (time(NULL) >= minimum_valid_time) return 0;
+
+            ntpd_argv[4] = (char *)ntp_servers[i];
+            busybox_argv[5] = (char *)ntp_servers[i];
+            usr_busybox_argv[5] = (char *)ntp_servers[i];
+
+            (void)wifi_exec((char *const *)ntpd_command, server_timeout_ms);
+
+            /* ntpd may set the clock even if its process reaches the timeout
+             * while exiting, so verify the clock after every server attempt. */
+            if (time(NULL) >= minimum_valid_time) return 0;
+        }
+
+        /* Do not keep retrying after Wi-Fi itself has disconnected. */
+        char status[2048];
+        if (wifi_cli_capture("status", status, sizeof(status), 1500) != 0 ||
+            !strstr(status, "wpa_state=COMPLETED")) {
+            snprintf(wifi_error, sizeof(wifi_error),
+                     "Wi-Fi disconnected while synchronizing system time");
+            return -1;
+        }
+
+        sleep(1);
+    }
 }
 
 static int wifi_connect_network(void) {

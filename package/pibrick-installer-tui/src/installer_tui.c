@@ -267,6 +267,9 @@ int main(void) {
     find_mouse();
     if (mouse_fd < 0) fprintf(stderr, "No relative mouse found in /dev/input; keyboard navigation remains available.\n");
 #endif
+#ifndef PIBRICK_TUI_NATIVE
+    start_brightness_mouse_worker();
+#endif
 
     draw_screen();
 
@@ -391,6 +394,7 @@ int main(void) {
 
         Page old_page = page;
         int old_selected = menus[page].selected;
+        int old_help_open = help_open;
         int old_progress = progress_value;
         int old_system_action_seconds = system_action_seconds_left;
         size_t old_password_len = wifi_password_len;
@@ -417,7 +421,15 @@ int main(void) {
             mouse_delta_y = 0;
             mouse_ignore_until = now_ms() + MOUSE_DEBOUNCE_MS;
 #endif
-            if (page == PAGE_SSID) {
+            if (key == '\t') {
+                help_open = !help_open;
+            } else if (help_open) {
+                /* Navigation keys dismiss the overlay without activating the
+                   underlying page. */
+                if (key == 9 || key == 27 || key == 8 || key == 127 ||
+                    key == 13 || key == ' ' || key == 1001 || key == 1002)
+                    help_open = 0;
+            } else if (page == PAGE_SSID) {
                 if (key == 27) {
                     back_page();
                 } else if (key == 13) {
@@ -499,7 +511,7 @@ int main(void) {
 
         if (!running) break;
 
-        if (page != old_page) {
+        if (page != old_page || help_open != old_help_open) {
             draw_screen();
         } else if (page == PAGE_PASSWORD && wifi_password_len != old_password_len) {
             if (terminal_size(&rows, &cols) == 0 && rows >= 20 && cols >= 50)

@@ -51,6 +51,12 @@ static int ssh_run_command(char *const argv[]) {
     int status = 0;
     if (pid < 0) return -1;
     if (pid == 0) {
+        int nullfd = open("/dev/null", O_WRONLY);
+        if (nullfd >= 0) {
+            (void)dup2(nullfd, STDOUT_FILENO);
+            (void)dup2(nullfd, STDERR_FILENO);
+            if (nullfd > STDERR_FILENO) close(nullfd);
+        }
         execv(argv[0], argv);
         _exit(127);
     }
@@ -113,23 +119,22 @@ static int ssh_port_is_listening(void) {
 }
 
 static int ssh_activate_server(void) {
-    char *keygen[] = {"/usr/bin/ssh-keygen", "-A", NULL};
+    // char *keygen[] = {"/usr/bin/ssh-keygen", "-A", NULL};
     char *test[] = {"/usr/sbin/sshd", "-t", "-f", "/run/pibrick-sshd_config", NULL};
     char *start[] = {"/usr/sbin/sshd", "-f", "/run/pibrick-sshd_config", NULL};
 
     if (ssh_port_is_listening()) return 0;
 
-    if (access("/usr/sbin/sshd", X_OK) != 0 ||
-        access("/usr/bin/ssh-keygen", X_OK) != 0) {
+    if (access("/usr/sbin/sshd", X_OK) != 0) {
         snprintf(ssh_server_error, sizeof(ssh_server_error),
-                 "OpenSSH server tools are not installed");
+                 "OpenSSH server is not installed");
         return -1;
     }
-    if (ssh_run_command(keygen) != 0) {
-        snprintf(ssh_server_error, sizeof(ssh_server_error),
-                 "Unable to generate SSH host keys");
-        return -1;
-    }
+    // if (ssh_run_command(keygen) != 0) {
+    //     snprintf(ssh_server_error, sizeof(ssh_server_error),
+    //              "Unable to generate SSH host keys");
+    //     return -1;
+    // }
     if (ssh_write_config() != 0 || ssh_run_command(test) != 0) {
         snprintf(ssh_server_error, sizeof(ssh_server_error),
                  "Unable to create or validate SSH configuration");
@@ -279,6 +284,7 @@ int main(void) {
                     terminal_after_wifi = 0;
                     menus[PAGE_SSH_PROMPT].selected = 0;
                     page = PAGE_SSH_PROMPT;
+                    draw_screen();
                 } else {
                     open_release_page();
                 }

@@ -107,91 +107,56 @@ static int download_confirm_cancel(pid_t child) {
 static unsigned long long download_remote_size(const char *url) {
     int pipefd[2];
     if (pipe(pipefd) != 0) return 0;
+
     pid_t child = fork();
     if (child < 0) {
-        close(pipefd[0]); close(pipefd[1]);
+        close(pipefd[0]);
+        close(pipefd[1]);
         return 0;
     }
+
     if (child == 0) {
         close(pipefd[0]);
         (void)dup2(pipefd[1], STDOUT_FILENO);
         close(pipefd[1]);
         int nullfd = open("/dev/null", O_WRONLY);
-        if (nullfd >= 0) { (void)dup2(nullfd, STDERR_FILENO); close(nullfd); }
+        if (nullfd >= 0) {
+            (void)dup2(nullfd, STDERR_FILENO);
+            close(nullfd);
+        }
+        /* This is only a progress estimate. Bound the metadata request and
+         * let the real download start even when the CDN omits Content-Length. */
         execlp("curl", "curl", "--head", "--location", "--silent", "--show-error",
-               "--fail", "--connect-timeout", "15", "--output", "/dev/null",
-               "--write-out", "%{remote_filesize}", url, (char *)NULL);
+               "--fail", "--connect-timeout", "5", "--max-time", "8",
+               "--output", "/dev/null", "--write-out", "%{remote_filesize}",
+               url, (char *)NULL);
         _exit(127);
     }
+
     close(pipefd[1]);
     char output[64] = {0};
     size_t used = 0;
-    while (used + 1 < sizeof(output)) {
+    for (;;) {
         ssize_t n = read(pipefd[0], output + used, sizeof(output) - used - 1);
-        if (n > 0) used += (size_t)n;
-        else if (n == 0) break;
-        else if (errno != EINTR) break;
+        if (n > 0) {
+            used += (size_t)n;
+            if (used + 1 >= sizeof(output)) break;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
     }
     close(pipefd[0]);
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        char *end = NULL;
-        unsigned long long value = strtoull(output, &end, 10);
-        if (end != output && value > 0) return value;
-    }
 
-    /* Some redirect/CDN responses do not populate %{remote_filesize}.
-     * Fall back to the final Content-Length header from the redirect chain. */
-    if (pipe(pipefd) != 0) return 0;
-    child = fork();
-    if (child < 0) {
-        close(pipefd[0]); close(pipefd[1]);
-        return 0;
-    }
-    if (child == 0) {
-        close(pipefd[0]);
-        (void)dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[1]);
-        int nullfd = open("/dev/null", O_WRONLY);
-        if (nullfd >= 0) { (void)dup2(nullfd, STDERR_FILENO); close(nullfd); }
-        execlp("curl", "curl", "--head", "--location", "--silent", "--show-error",
-               "--fail", "--connect-timeout", "15", "--dump-header", "-",
-               "--output", "/dev/null", url, (char *)NULL);
-        _exit(127);
-    }
-    close(pipefd[1]);
-    char headers[32768];
-    size_t header_used = 0;
-    while (header_used + 1 < sizeof(headers)) {
-        ssize_t n = read(pipefd[0], headers + header_used,
-                         sizeof(headers) - header_used - 1);
-        if (n > 0) header_used += (size_t)n;
-        else if (n == 0) break;
-        else if (errno != EINTR) break;
-    }
-    close(pipefd[0]);
-    headers[header_used] = '\0';
+    int status = 0;
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
 
-    unsigned long long content_length = 0;
-    char *line = headers;
-    while (*line) {
-        char *next = strchr(line, '\n');
-        if (next) *next = '\0';
-        while (*line == ' ' || *line == '\t') ++line;
-        if (strncasecmp(line, "Content-Length:", 15) == 0) {
-            char *value_start = line + 15;
-            while (*value_start == ' ' || *value_start == '\t') ++value_start;
-            char *end = NULL;
-            unsigned long long value = strtoull(value_start, &end, 10);
-            if (end != value_start) content_length = value;
-        }
-        if (!next) break;
-        line = next + 1;
-    }
-    return content_length;
+    char *end = NULL;
+    unsigned long long value = strtoull(output, &end, 10);
+    if (end == output || value == 0) return 0;
+    return value;
 }
 
 static int download_run_curl(const char *url, const char *destination) {

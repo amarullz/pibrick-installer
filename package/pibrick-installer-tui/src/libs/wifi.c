@@ -508,13 +508,13 @@ static int wifi_is_connected(void) {
     return wifi_get_ipv4_address(address, sizeof(address)) == 0;
 }
 
-/* Return true only when wpa_supplicant is already associated with the
- * selected SSID and a DNS-resolved Internet ping succeeds. In that case,
- * keep the existing association, address and routes instead of reconnecting. */
+/* Return true when the selected SSID is already associated and has an IPv4
+ * address. Internet ping is deliberately not used here: DNS/ICMP can be slow
+ * or blocked even while Wi-Fi is connected, and must not trigger a reconnect. */
 static int wifi_selected_network_is_online(void) {
     char status[2048];
     if (!wifi_selected_ssid[0] ||
-        wifi_cli_capture("status", status, sizeof(status), 2500) != 0 ||
+        wifi_cli_capture("status", status, sizeof(status), 1500) != 0 ||
         !strstr(status, "wpa_state=COMPLETED"))
         return 0;
 
@@ -530,22 +530,8 @@ static int wifi_selected_network_is_online(void) {
     }
     if (!same_ssid) return 0;
 
-    char *ping[] = {"ping", "-c", "1", "-W", "3", "google.com", NULL};
-    if (wifi_exec(ping, 5000) == 0) return 1;
-
-    /* Some Buildroot configurations provide BusyBox's applet without the
-     * standalone /bin/ping symlink. */
-    if (access("/bin/busybox", X_OK) == 0) {
-        char *busybox_ping[] = {"/bin/busybox", "ping", "-c", "1", "-W", "3",
-                                "google.com", NULL};
-        if (wifi_exec(busybox_ping, 5000) == 0) return 1;
-    } else if (access("/usr/bin/busybox", X_OK) == 0) {
-        char *busybox_ping[] = {"/usr/bin/busybox", "ping", "-c", "1", "-W", "3",
-                                "google.com", NULL};
-        if (wifi_exec(busybox_ping, 5000) == 0) return 1;
-    }
-
-    return 0;
+    char address[64];
+    return wifi_get_ipv4_address(address, sizeof(address)) == 0;
 }
 
 static WifiSecurity wifi_parse_security(const char *flags) {
@@ -649,42 +635,27 @@ static int wifi_scan_networks(void) {
     if (wifi_ensure_supplicant() != 0) goto scan_failed;
     wifi_update_connected_ssid();
 
-    /* A running daemon may still be creating its control socket, or may be
-     * completing a scan from the previous refresh.  Treat FAIL-BUSY as an
-     * in-progress scan rather than a hard failure. */
+    /* wifi_ensure_supplicant() has already waited for the control socket
+     * when it starts the daemon. Do not repeat the same readiness polling here. */
     char response[8192];
-    long long ready_deadline = wifi_now_ms() + 8000;
-    int ready = 0;
-    while (wifi_now_ms() < ready_deadline) {
-        if (wifi_cli_capture("ping", response, sizeof(response), 1500) == 0 &&
-            strstr(response, "PONG")) { ready = 1; break; }
-        struct timespec pause = {0, 250000000L};
-        nanosleep(&pause, NULL);
-    }
-    if (!ready) {
-        snprintf(wifi_error, sizeof(wifi_error), "Wi-Fi control interface unavailable");
-        goto scan_failed;
-    }
-
-    int scan_result = wifi_cli_capture("scan", response, sizeof(response), 3000);
+    int scan_result = wifi_cli_capture("scan", response, sizeof(response), 2000);
     if (scan_result != 0 || (!strstr(response, "OK") && !strstr(response, "FAIL-BUSY"))) {
         snprintf(wifi_error, sizeof(wifi_error), "Wi-Fi scan request failed: %.90s",
                  response[0] ? response : "no response from wpa_supplicant");
         goto scan_failed;
     }
 
-    /* scan is asynchronous.  Wait for a complete/stable result set instead
-     * of reading immediately (which can return stale or partially populated
-     * results).  This also handles a scan already in progress. */
+    /* Scan results are asynchronous. Poll frequently and accept a stable
+     * result set instead of imposing the old 3-second minimum wait. */
     long long started = wifi_now_ms();
-    long long deadline = started + 15000;
+    long long deadline = started + 10000;
     char previous[8192] = "";
     int stable_count = 0;
     WifiNetwork parsed[WIFI_MAX_NETWORKS];
     while (wifi_now_ms() < deadline) {
-        struct timespec pause = {1, 0};
+        struct timespec pause = {0, 250000000L};
         nanosleep(&pause, NULL);
-        if (wifi_cli_capture("scan_results", response, sizeof(response), 3000) != 0)
+        if (wifi_cli_capture("scan_results", response, sizeof(response), 1500) != 0)
             continue;
         int count = wifi_parse_scan_results(response, parsed, WIFI_MAX_NETWORKS);
         if (count > 0) {
@@ -693,8 +664,8 @@ static int wifi_scan_networks(void) {
                 snprintf(previous, sizeof(previous), "%s", response);
                 stable_count = 0;
             }
-            /* Require at least 3 seconds and two identical snapshots. */
-            if (wifi_now_ms() - started >= 3000 && stable_count >= 1) {
+            /* Two identical snapshots, with a short minimum scan interval. */
+            if (wifi_now_ms() - started >= 1000 && stable_count >= 1) {
                 memcpy(wifi_networks, parsed, (size_t)count * sizeof(parsed[0]));
                 wifi_network_count = count;
                 break;
@@ -1006,11 +977,11 @@ static int wifi_sync_system_time(void) {
 
     int result;
     if (have_ntpd) {
-        result = wifi_exec(ntpd_argv, 30000);
+        result = wifi_exec(ntpd_argv, 8000);
     } else if (access("/bin/busybox", X_OK) == 0) {
-        result = wifi_exec(busybox_argv, 30000);
+        result = wifi_exec(busybox_argv, 8000);
     } else if (access("/usr/bin/busybox", X_OK) == 0) {
-        result = wifi_exec(usr_busybox_argv, 30000);
+        result = wifi_exec(usr_busybox_argv, 8000);
     } else {
         snprintf(wifi_error, sizeof(wifi_error),
                  "Wi-Fi connected, but NTP client is missing (enable BusyBox NTPD)");
@@ -1034,13 +1005,9 @@ static int wifi_sync_system_time(void) {
 }
 
 static int wifi_connect_network(void) {
-    if (wifi_find_interface() != 0) return -1;
-    char *up[] = {"ip", "link", "set", "dev", wifi_interface, "up", NULL};
-    if (wifi_exec(up, 3000) != 0) {
-        snprintf(wifi_error, sizeof(wifi_error), "Unable to enable wireless interface");
-        return -1;
-    }
-    wifi_disable_power_save();
+    /* This performs interface discovery/link-up once and ensures the control
+     * socket is ready. Avoid repeating those same setup commands below. */
+    if (wifi_ensure_supplicant() != 0) return -1;
 
     /* The Wi-Fi manager may be reopened while this same network is still
      * connected. If association and Internet access are healthy, continue

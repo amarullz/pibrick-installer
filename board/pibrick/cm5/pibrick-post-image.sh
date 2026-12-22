@@ -79,10 +79,10 @@ sed -i -E \
     -e 's/ $//' \
     "$BOOTFS_DIR/cmdline.txt"
 
-# Enable the built-in 16x32 Terminus console font.
-if ! grep -qw 'fbcon=font:TER16x32' "$BOOTFS_DIR/cmdline.txt"; then
-    sed -i 's/$/ fbcon=font:TER16x32/' "$BOOTFS_DIR/cmdline.txt"
-fi
+# Quiet kernel boot messages and configure the console.
+sed -i 's/$/ quiet loglevel=3 fbcon=font:TER16x32/' \
+    "$BOOTFS_DIR/cmdline.txt"
+
 
 # Size the FAT32 image from the actual payload, with 8 MiB reserved
 # for FAT metadata and future firmware additions.

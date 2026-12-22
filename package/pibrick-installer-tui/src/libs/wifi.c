@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <time.h>
 
 #define WIFI_MAX_NETWORKS 10
 #define WIFI_IFACE_MAX 32
@@ -69,6 +70,14 @@ static int wifi_exec(char *const argv[], int timeout_ms) {
         _exit(127);
     }
     return wifi_wait_child(pid, timeout_ms, NULL);
+}
+
+/* Disable 802.11 power saving for the installer session. Large image downloads
+ * are throughput-sensitive, and the minimal Buildroot image should not leave
+ * the adapter in its power-saving default state. */
+static void wifi_disable_power_save(void) {
+    char *argv[] = {"iw", "dev", wifi_interface, "set", "power_save", "off", NULL};
+    (void)wifi_exec(argv, 3000);
 }
 
 static int wifi_capture(char *const argv[], char *output, size_t output_size,
@@ -148,14 +157,45 @@ static int wifi_capture(char *const argv[], char *output, size_t output_size,
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
+static int wifi_set_interface_name(const char *name) {
+    if (!name || !*name || strlen(name) >= sizeof(wifi_interface)) return -1;
+    /* Only accept an interface that currently exists in sysfs. */
+    char path[512];
+    struct stat st;
+    snprintf(path, sizeof(path), "/sys/class/net/%s", name);
+    if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    snprintf(wifi_interface, sizeof(wifi_interface), "%s", name);
+    return 0;
+}
+
 static int wifi_find_interface(void) {
-    DIR *dir = opendir("/sys/class/net");
+    DIR *dir;
     struct dirent *entry;
+    wifi_interface[0] = '\0';
+
+    /* Prefer nl80211's view of wireless interfaces. This catches interfaces
+     * that are not exposed through the legacy per-interface sysfs markers. */
+    char output[4096];
+    char *iw_argv[] = {"iw", "dev", NULL};
+    if (wifi_capture(iw_argv, output, sizeof(output), 3000) == 0) {
+        char *line = output;
+        while (*line) {
+            char *next = strchr(line, '\n');
+            if (next) *next = '\0';
+            while (*line == ' ' || *line == '\t') ++line;
+            if (strncmp(line, "Interface ", 10) == 0 &&
+                wifi_set_interface_name(line + 10) == 0) return 0;
+            if (!next) break;
+            line = next + 1;
+        }
+    }
+
+    /* Fallback for systems that do not include iw. */
+    dir = opendir("/sys/class/net");
     if (!dir) {
         snprintf(wifi_error, sizeof(wifi_error), "Unable to inspect network interfaces");
         return -1;
     }
-    wifi_interface[0] = '\0';
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] == '.') continue;
         char path[512];
@@ -163,18 +203,42 @@ static int wifi_find_interface(void) {
         if (strlen(entry->d_name) >= sizeof(wifi_interface)) continue;
         snprintf(path, sizeof(path), "/sys/class/net/%s/wireless", entry->d_name);
         if (stat(path, &st) == 0) {
-            memcpy(wifi_interface, entry->d_name, strlen(entry->d_name) + 1);
+            snprintf(wifi_interface, sizeof(wifi_interface), "%s", entry->d_name);
             break;
         }
         snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211", entry->d_name);
         if (stat(path, &st) == 0) {
-            memcpy(wifi_interface, entry->d_name, strlen(entry->d_name) + 1);
+            snprintf(wifi_interface, sizeof(wifi_interface), "%s", entry->d_name);
             break;
         }
     }
     closedir(dir);
+
+    /* Last sysfs fallback: enumerate each PHY device net directory. This is
+     * useful on drivers whose per-interface wireless marker is not populated. */
     if (!wifi_interface[0]) {
-        snprintf(wifi_error, sizeof(wifi_error), "No wireless interface detected");
+        DIR *phys = opendir("/sys/class/ieee80211");
+        if (phys) {
+            while ((entry = readdir(phys)) != NULL && !wifi_interface[0]) {
+                if (entry->d_name[0] == '.') continue;
+                char path[512];
+                snprintf(path, sizeof(path), "/sys/class/ieee80211/%s/device/net", entry->d_name);
+                DIR *nets = opendir(path);
+                if (!nets) continue;
+                struct dirent *net;
+                while ((net = readdir(nets)) != NULL) {
+                    if (net->d_name[0] == '.') continue;
+                    if (wifi_set_interface_name(net->d_name) == 0) break;
+                }
+                closedir(nets);
+            }
+            closedir(phys);
+        }
+    }
+
+    if (!wifi_interface[0]) {
+        snprintf(wifi_error, sizeof(wifi_error),
+                 "No Wi-Fi interface found; check kernel driver and firmware");
         return -1;
     }
     return 0;
@@ -294,11 +358,20 @@ static int wifi_start_supplicant(void) {
 
 static int wifi_ensure_supplicant(void) {
     if (wifi_find_interface() != 0) return -1;
+
+    /* Clear a software rfkill block before bringing the netdev up. A hard
+     * rfkill switch cannot be overridden; the subsequent link-up check will
+     * fail and the user will receive a useful error. */
+    char *rfkill[] = {"rfkill", "unblock", "wifi", NULL};
+    (void)wifi_exec(rfkill, 2000); /* rfkill is optional on minimal images. */
+
     char *up[] = {"ip", "link", "set", "dev", wifi_interface, "up", NULL};
     if (wifi_exec(up, 3000) != 0) {
-        snprintf(wifi_error, sizeof(wifi_error), "Unable to enable wireless interface");
+        snprintf(wifi_error, sizeof(wifi_error),
+                 "Cannot bring %s up; check rfkill and Wi-Fi driver", wifi_interface);
         return -1;
     }
+    wifi_disable_power_save();
 
     if (access(WIFI_PID_FILE, R_OK) == 0) {
         FILE *pidfile = fopen(WIFI_PID_FILE, "r");
@@ -709,6 +782,57 @@ static int wifi_apply_dhcp_lease(const char *dhcp_output) {
     return 0;
 }
 
+/* Synchronize the system clock before the installer performs HTTPS requests.
+ * The CM5 may boot without a battery-backed RTC, leaving the clock at 1970.
+ * Prefer a standalone ntpd applet, but also support BusyBox builds that do not
+ * install an ntpd symlink.
+ */
+static int wifi_sync_system_time(void) {
+    static const char *ntpd_paths[] = {
+        "/usr/sbin/ntpd", "/sbin/ntpd", "/usr/bin/ntpd", "/bin/ntpd"
+    };
+    char *ntpd_argv[] = {"ntpd", "-n", "-q", "-p", "pool.ntp.org", NULL};
+    char *busybox_argv[] = {"/bin/busybox", "ntpd", "-n", "-q", "-p", "pool.ntp.org", NULL};
+    char *usr_busybox_argv[] = {"/usr/bin/busybox", "ntpd", "-n", "-q", "-p", "pool.ntp.org", NULL};
+    int have_ntpd = 0;
+
+    for (size_t i = 0; i < sizeof(ntpd_paths) / sizeof(ntpd_paths[0]); ++i) {
+        if (access(ntpd_paths[i], X_OK) == 0) {
+            ntpd_argv[0] = (char *)ntpd_paths[i];
+            have_ntpd = 1;
+            break;
+        }
+    }
+
+    int result;
+    if (have_ntpd) {
+        result = wifi_exec(ntpd_argv, 30000);
+    } else if (access("/bin/busybox", X_OK) == 0) {
+        result = wifi_exec(busybox_argv, 30000);
+    } else if (access("/usr/bin/busybox", X_OK) == 0) {
+        result = wifi_exec(usr_busybox_argv, 30000);
+    } else {
+        snprintf(wifi_error, sizeof(wifi_error),
+                 "Wi-Fi connected, but NTP client is missing (enable BusyBox NTPD)");
+        return -1;
+    }
+
+    /* Do not proceed to GitHub HTTPS with an obviously unset system clock. */
+    time_t now = time(NULL);
+    if (result != 0 || now < (time_t)1704067200) { /* 2024-01-01 UTC */
+        if (result == -2) {
+            snprintf(wifi_error, sizeof(wifi_error),
+                     "Wi-Fi connected, but time sync timed out; check NTP access");
+        } else {
+            snprintf(wifi_error, sizeof(wifi_error),
+                     "Wi-Fi connected, but time sync failed; check NTP/UDP 123");
+        }
+        return -1;
+    }
+
+    return 0;
+}
+
 static int wifi_connect_network(void) {
     if (wifi_find_interface() != 0) return -1;
     char *up[] = {"ip", "link", "set", "dev", wifi_interface, "up", NULL};
@@ -716,6 +840,7 @@ static int wifi_connect_network(void) {
         snprintf(wifi_error, sizeof(wifi_error), "Unable to enable wireless interface");
         return -1;
     }
+    wifi_disable_power_save();
     if (wifi_selected_security != WIFI_SECURITY_OPEN &&
         (wifi_password_len < 8 || wifi_password_len > 63)) {
         snprintf(wifi_error, sizeof(wifi_error), "Wi-Fi password must be 8-63 characters");
@@ -810,6 +935,11 @@ static int wifi_connect_network(void) {
 
     /* Apply the lease explicitly in C and verify the exact assigned address. */
     if (wifi_apply_dhcp_lease(dhcp_output) != 0) return -1;
+
+    /* DNS and routing are now configured. Synchronize the clock before the
+     * next screen fetches GitHub releases over HTTPS. */
+    if (wifi_sync_system_time() != 0) return -1;
+
     return 0;
 }
 

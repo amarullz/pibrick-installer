@@ -219,8 +219,8 @@ static void next_page(void) {
             switch (menus[PAGE_WELCOME].selected) {
                 case 0: open_wifi_page(); break;       /* Start installation */
                 case 2: open_terminal_requested = 1; break; /* Open an interactive child shell */
-                case 4: running = 0; break;            /* Reboot action hook */
-                case 5: running = 0; break;            /* Power-off action hook */
+                case 4: perform_system_action(0); break; /* Reboot */
+                case 5: perform_system_action(1); break; /* Power off */
                 default: break;                        /* Separators are not actions */
             }
             break;
@@ -415,7 +415,12 @@ static void next_page(void) {
                 page = PAGE_SUCCESS;
             }
             break;
-        case PAGE_SUCCESS: running = 0; break;
+        case PAGE_SUCCESS:
+            if (menus[PAGE_SUCCESS].selected == 0)
+                perform_system_action(0); /* Reboot */
+            else if (menus[PAGE_SUCCESS].selected == 1)
+                perform_system_action(1); /* Power off */
+            break;
         default: break;
     }
 }

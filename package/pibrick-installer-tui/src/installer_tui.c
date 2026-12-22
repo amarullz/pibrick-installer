@@ -16,10 +16,14 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/reboot.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Actions invoked by the application workflow in libs/app.c. */
+static void perform_system_action(int poweroff);
 
 /* Application state and workflow. */
 #include "libs/app.c"
@@ -42,8 +46,18 @@ static void launch_terminal_child(void) {
     fflush(stdout);
     restore_terminal();
 
+    /* Start the shell on a clean console with a short return instruction. */
+    printf("\033[2J\033[H");
+    printf("\033[1;36mpiBrick Installer Command Terminal\033[0m\n");
+    printf("\033[90mType 'exit' and press Enter to return to the installer.\033[0m\n\n");
+    fflush(stdout);
+
     child = fork();
     if (child == 0) {
+        /* Do not inherit the installer's signal handlers in the shell. */
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
         execlp("bash", "bash", "-i", (char *)NULL);
         perror("Unable to start bash");
         _exit(127);
@@ -58,6 +72,30 @@ static void launch_terminal_child(void) {
             break;
         }
     }
+
+    configure_terminal();
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
+    find_mouse();
+#endif
+    draw_screen();
+}
+
+/* Perform the requested system action only after leaving raw TUI mode. */
+static void perform_system_action(int poweroff) {
+    const char *action = poweroff ? "power off" : "reboot";
+
+    fflush(stdout);
+    restore_terminal();
+    sync();
+
+    if (reboot(poweroff ? RB_POWER_OFF : RB_AUTOBOOT) == 0) {
+        _exit(EXIT_SUCCESS);
+    }
+
+    fprintf(stderr, "\nUnable to %s: %s\n", action, strerror(errno));
+    fprintf(stderr, "Press Enter to return to piBrick Installer...");
+    fflush(stderr);
+    (void)getchar();
 
     configure_terminal();
 #ifndef PIBRICK_TUI_DISABLE_MOUSE

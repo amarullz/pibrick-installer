@@ -51,6 +51,8 @@ typedef struct {
     char checksum_filename[272];
     char checksum_url[1024];
     char sha256[65];
+    unsigned long long image_size_bytes;
+    char image_size_label[16];
     int available;
 } ReleaseEdition;
 
@@ -87,6 +89,7 @@ static char release_tags[MAX_ITEMS][128];
 static char release_labels[MAX_ITEMS][128];
 static int release_count;
 static ReleaseEdition release_editions[2];
+static char edition_menu_labels[2][64];
 static int selected_edition_index;
 static int download_attempted;
 static int download_failed;
@@ -400,10 +403,20 @@ static void next_page(void) {
                     draw_screen();
                     break;
                 }
-                menus[PAGE_EDITION].items[0] = release_editions[0].available
-                    ? "GNOME" : "GNOME  [Not available]";
-                menus[PAGE_EDITION].items[1] = release_editions[1].available
-                    ? "Minimal" : "Minimal  [Not available]";
+                snprintf(edition_menu_labels[0], sizeof(edition_menu_labels[0]),
+                         release_editions[0].available
+                             ? "GNOME                 %s"
+                             : "GNOME       [Not available]",
+                         release_editions[0].image_size_label[0]
+                             ? release_editions[0].image_size_label : "Size unknown");
+                snprintf(edition_menu_labels[1], sizeof(edition_menu_labels[1]),
+                         release_editions[1].available
+                             ? "Minimal               %s"
+                             : "Minimal     [Not available]",
+                         release_editions[1].image_size_label[0]
+                             ? release_editions[1].image_size_label : "Size unknown");
+                menus[PAGE_EDITION].items[0] = edition_menu_labels[0];
+                menus[PAGE_EDITION].items[1] = edition_menu_labels[1];
                 selected_edition_index = release_editions[0].available ? 0 : 1;
                 menus[PAGE_EDITION].selected = selected_edition_index;
                 menus[PAGE_EDITION].subtitle = "Choose an available piBrick OS edition";

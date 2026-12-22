@@ -291,6 +291,46 @@ static int release_copy_string(char *destination, size_t destination_size,
     return 1;
 }
 
+/* Query the asset's HTTP metadata only. This sends a HEAD request and does
+ * not download the image; GitHub's Atom feed itself does not include asset
+ * byte sizes, so the release asset URL is used for Content-Length. */
+static unsigned long long release_get_asset_size(const char *url) {
+    char command[1600];
+    int written = snprintf(command, sizeof(command),
+        "curl -fsSLI --connect-timeout 8 --max-time 30 '%s' 2>/dev/null", url);
+    if (written <= 0 || (size_t)written >= sizeof(command)) return 0;
+
+    FILE *pipe = popen(command, "r");
+    if (!pipe) return 0;
+
+    unsigned long long size = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), pipe)) {
+        if (strncasecmp(line, "Content-Length:", 15) != 0) continue;
+        char *value = line + 15;
+        while (*value == ' ' || *value == '\t') ++value;
+        char *end = NULL;
+        unsigned long long parsed = strtoull(value, &end, 10);
+        if (end != value) size = parsed;
+    }
+    (void)pclose(pipe);
+    return size;
+}
+
+static void release_format_size(unsigned long long bytes, char *label,
+                                size_t label_size) {
+    if (!label || label_size == 0) return;
+    label[0] = '\0';
+    if (bytes == 0) return;
+
+    const double mib = 1024.0 * 1024.0;
+    const double gib = 1024.0 * mib;
+    if ((double)bytes >= gib)
+        snprintf(label, label_size, "%.1f GB", (double)bytes / gib);
+    else
+        snprintf(label, label_size, "%.0f MB", (double)bytes / mib);
+}
+
 static int release_parse_assets(const char *html, const char *tag) {
     char image_urls[2][1024] = {{0}};
     char image_names[2][256] = {{0}};
@@ -391,6 +431,12 @@ static int release_parse_assets(const char *html, const char *tag) {
             memset(&release_editions[i], 0, sizeof(release_editions[i]));
             continue;
         }
+
+        release_editions[i].image_size_bytes =
+            release_get_asset_size(release_editions[i].image_url);
+        release_format_size(release_editions[i].image_size_bytes,
+                            release_editions[i].image_size_label,
+                            sizeof(release_editions[i].image_size_label));
 
         size_t checksum_length = 0;
         char *checksum_data = release_read_url(release_editions[i].checksum_url,

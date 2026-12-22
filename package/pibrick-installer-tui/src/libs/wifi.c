@@ -472,11 +472,40 @@ static void wifi_update_connected_ssid(void) {
     }
 }
 
-/* Report whether the installer is already associated with a Wi-Fi network. */
+/* Check whether the Wi-Fi interface already has a usable IPv4 address.
+ * This also works when the connection was established outside this TUI. */
+static int wifi_get_ipv4_address(char *address, size_t address_size) {
+    char output[2048];
+    if (!address || address_size == 0) return -1;
+    address[0] = '\0';
+    if (!wifi_interface[0] && wifi_find_interface() != 0) return -1;
+    char *argv[] = {"ip", "-4", "addr", "show", "dev", wifi_interface, NULL};
+    if (wifi_capture(argv, output, sizeof(output), 3000) != 0) return -1;
+
+    char *save = NULL;
+    for (char *line = strtok_r(output, "\r\n", &save);
+         line; line = strtok_r(NULL, "\r\n", &save)) {
+        char *inet = strstr(line, "inet ");
+        if (!inet) continue;
+        inet += 5;
+        char *end = strchr(inet, '/');
+        if (!end) continue;
+        size_t length = (size_t)(end - inet);
+        if (length == 0 || length >= address_size) continue;
+        memcpy(address, inet, length);
+        address[length] = '\0';
+        if (strcmp(address, "127.0.0.1") != 0) return 0;
+        address[0] = '\0';
+    }
+    return -1;
+}
+
 static int wifi_is_connected(void) {
-    if (wifi_find_interface() != 0) return 0;
+    char address[64];
+    if (!wifi_interface[0] && wifi_find_interface() != 0) return 0;
     wifi_update_connected_ssid();
-    return wifi_connected_ssid[0] != '\0';
+    if (wifi_connected_ssid[0]) return 1;
+    return wifi_get_ipv4_address(address, sizeof(address)) == 0;
 }
 
 /* Return true only when wpa_supplicant is already associated with the

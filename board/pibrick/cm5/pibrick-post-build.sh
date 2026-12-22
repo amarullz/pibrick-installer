@@ -114,6 +114,25 @@ ln -sf "$NVRAM_FILE" \
 # Remove SSH daemon autostart to avoid exposing the device to the network before the user has configured Wi-Fi and set a password.
 rm -f "$TARGET_DIR/etc/init.d/S50sshd"
 
+# Generate SSH host keys during Buildroot build.
+SSH_DIR="$TARGET_DIR/etc/ssh"
+mkdir -p "$SSH_DIR"
+chmod 0700 "$SSH_DIR"
+if [[ ! -f "$SSH_DIR/ssh_host_ed25519_key" ]]; then
+    echo "[piBrick] Generating SSH ED25519 host key..."
+    ssh-keygen -q -t ed25519 -N "" \
+        -f "$SSH_DIR/ssh_host_ed25519_key"
+fi
+if [[ ! -f "$SSH_DIR/ssh_host_rsa_key" ]]; then
+    echo "[piBrick] Generating SSH RSA host key..."
+    ssh-keygen -q -t rsa -b 3072 -N "" \
+        -f "$SSH_DIR/ssh_host_rsa_key"
+fi
+chmod 0600 "$SSH_DIR"/ssh_host_*_key
+chmod 0644 "$SSH_DIR"/ssh_host_*.pub
+echo "[piBrick] SSH host keys generated."
+
+
 echo "[piBrick] Configured:"
 echo "[piBrick]   - Installer TUI autostart"
 echo "[piBrick]   - Panel module autoload"

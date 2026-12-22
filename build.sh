@@ -25,6 +25,9 @@ RECONFIGURE=0
 CLEAN=0
 MENUCONFIG=0
 
+# Buildroot package name (without the package directory).
+TUI_PACKAGE="pibrick-installer-tui"
+
 usage() {
     sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
 }
@@ -77,6 +80,7 @@ echo
 echo "[piBrick] Buildroot : $BUILDROOT_DIR"
 echo "[piBrick] Output    : $O"
 echo "[piBrick] External  : $BR2_EXTERNAL"
+echo "[piBrick] TUI       : $TUI_PACKAGE (forced rebuild)"
 echo
 
 if ((CLEAN)); then
@@ -102,6 +106,13 @@ if ((MENUCONFIG)); then
     echo "[piBrick] menuconfig finished; no image build was started."
     exit 0
 fi
+
+# Remove the TUI package build directory so the following full Buildroot
+# build recompiles and reinstalls it even when Buildroot would otherwise
+# consider the package up to date.
+echo
+echo "[piBrick] Forcing rebuild of $TUI_PACKAGE..."
+make "${MAKE_ARGS[@]}" "${TUI_PACKAGE}-dirclean"
 
 echo
 echo "[piBrick] Starting build..."

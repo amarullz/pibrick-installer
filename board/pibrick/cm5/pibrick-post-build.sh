@@ -45,4 +45,8 @@ drm-rp1-dsi
 panel-pibrick
 EOF
 
+cat > "$MODULES_DIR/pibrick-wifi.conf" <<'EOF'
+brcmfmac
+EOF
+
 echo "[piBrick] Configured panel module autoload and installer TUI autostart."

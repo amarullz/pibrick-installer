@@ -34,7 +34,7 @@ typedef enum {
     PAGE_WELCOME, PAGE_WIFI, PAGE_SSID, PAGE_PASSWORD, PAGE_CONNECTING,
     PAGE_RELEASE, PAGE_EDITION, PAGE_TARGET, PAGE_CONFIRM,
     PAGE_DOWNLOAD, PAGE_FLASH, PAGE_VERIFY, PAGE_SUCCESS,
-    PAGE_TERMINAL_PROMPT, PAGE_SYSTEM_ACTION, PAGE_COUNT
+    PAGE_TERMINAL_PROMPT, PAGE_SSH_PROMPT, PAGE_SYSTEM_ACTION, PAGE_COUNT
 } Page;
 
 typedef struct {
@@ -58,6 +58,7 @@ static struct termios original_termios;
 static int terminal_configured;
 static int running = 1;
 static int open_terminal_requested;
+static int ssh_enable_requested;
 /* Set when the user chose to connect Wi-Fi before opening the shell. */
 static int terminal_after_wifi;
 #ifndef PIBRICK_TUI_DISABLE_MOUSE
@@ -118,6 +119,7 @@ static void wifi_select_manual(const char *ssid);
 static int wifi_connect_network(void);
 static const char *wifi_last_error(void);
 static void wifi_restore_selected_password(void);
+static int wifi_is_connected(void);
 #endif
 
 static Menu menus[PAGE_COUNT] = {
@@ -134,7 +136,8 @@ static Menu menus[PAGE_COUNT] = {
     [PAGE_FLASH] = {"Installing piBrick OS", "Writing image to selected storage", {"Do not power off your device"}, 1, 0},
     [PAGE_VERIFY] = {"Verifying installation", "Checking the written image", {"Please wait..."}, 1, 0},
     [PAGE_SUCCESS] = {"Installation complete!", "piBrick OS has been installed successfully", {"Reboot device", "Power off"}, 2, 0},
-    [PAGE_TERMINAL_PROMPT] = {"Open Terminal", "Would you like to connect to Wi-Fi first?", {"Connect to Wi-Fi, then open terminal", "Open terminal without Wi-Fi", "Cancel"}, 3, 0}
+    [PAGE_TERMINAL_PROMPT] = {"Open Terminal", "Would you like to connect to Wi-Fi first?", {"Connect to Wi-Fi, then open terminal", "Open terminal without Wi-Fi", "Cancel"}, 3, 0},
+    [PAGE_SSH_PROMPT] = {"Enable SSH server?", "Allow remote access to this device over Wi-Fi?", {"Yes, enable SSH server", "No, continue without SSH"}, 2, 0}
 };
 
 /* Implemented in libs/release.c and libs/ui.c. */
@@ -253,7 +256,20 @@ static void next_page(void) {
         case PAGE_WELCOME:
             switch (menus[PAGE_WELCOME].selected) {
                 case 0: open_wifi_page(); break;       /* Start installation */
-                case 2: menus[PAGE_TERMINAL_PROMPT].selected = 0; page = PAGE_TERMINAL_PROMPT; break;
+                case 2:
+#ifndef PIBRICK_TUI_NATIVE
+                    /* If Wi-Fi is already associated, skip the Wi-Fi question
+                     * and ask whether the user wants remote SSH access. */
+                    if (wifi_is_connected()) {
+                        menus[PAGE_SSH_PROMPT].selected = 0;
+                        page = PAGE_SSH_PROMPT;
+                    } else
+#endif
+                    {
+                        menus[PAGE_TERMINAL_PROMPT].selected = 0;
+                        page = PAGE_TERMINAL_PROMPT;
+                    }
+                    break;
                 case 4: begin_system_action(0); break; /* Reboot */
                 case 5: begin_system_action(1); break; /* Power off */
                 default: break;                        /* Separators are not actions */
@@ -270,6 +286,11 @@ static void next_page(void) {
             } else {
                 page = PAGE_WELCOME;
             }
+            break;
+        case PAGE_SSH_PROMPT:
+            ssh_enable_requested = menus[PAGE_SSH_PROMPT].selected == 0;
+            page = PAGE_WELCOME;
+            open_terminal_requested = 1;
             break;
         case PAGE_WIFI:
             /* The visual separator is a layout item, never an action. */
@@ -482,6 +503,7 @@ static void next_page(void) {
 static void back_page(void) {
     switch (page) {
         case PAGE_TERMINAL_PROMPT: page = PAGE_WELCOME; break;
+        case PAGE_SSH_PROMPT: page = PAGE_WELCOME; break;
         case PAGE_SYSTEM_ACTION: cancel_system_action(); break;
         case PAGE_WIFI: terminal_after_wifi = 0; page = PAGE_WELCOME; break;
         case PAGE_SSID: page = PAGE_WIFI; break;

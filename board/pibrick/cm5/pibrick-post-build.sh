@@ -111,6 +111,9 @@ install -m 0644 "$NVRAM_PATH" "$FW_DIR/$NVRAM_FILE"
 ln -sf "$NVRAM_FILE" \
     "$FW_DIR/brcmfmac43455-sdio.txt"
 
+# Remove SSH daemon autostart to avoid exposing the device to the network before the user has configured Wi-Fi and set a password.
+rm -f "$TARGET_DIR/etc/init.d/S50sshd"
+
 echo "[piBrick] Configured:"
 echo "[piBrick]   - Installer TUI autostart"
 echo "[piBrick]   - Panel module autoload"

@@ -472,6 +472,13 @@ static void wifi_update_connected_ssid(void) {
     }
 }
 
+/* Report whether the installer is already associated with a Wi-Fi network. */
+static int wifi_is_connected(void) {
+    if (wifi_find_interface() != 0) return 0;
+    wifi_update_connected_ssid();
+    return wifi_connected_ssid[0] != '\0';
+}
+
 /* Return true only when wpa_supplicant is already associated with the
  * selected SSID and a DNS-resolved Internet ping succeeds. In that case,
  * keep the existing association, address and routes instead of reconnecting. */

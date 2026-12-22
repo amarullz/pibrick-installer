@@ -45,7 +45,7 @@ drm-rp1-dsi
 panel-pibrick
 EOF
 
-cat > "$MODULES_DIR/pibrick-wifi.conf" <<'EOF'
+cat > "$TARGET_DIR/etc/modules-load.d/pibrick-wifi.conf" <<'EOF'
 brcmfmac
 EOF
 

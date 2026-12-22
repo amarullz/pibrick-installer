@@ -20,9 +20,12 @@ elif [[ -d "$TARGET_DIR/etc/systemd" ]]; then
     cat > "$SERVICE_DIR/pibrick-installer-tui.service" <<'SERVICE'
 [Unit]
 Description=piBrick Installer TUI
-After=systemd-user-sessions.service
+DefaultDependencies=no
+After=local-fs.target systemd-udev-trigger.service
+Before=basic.target
 
 [Service]
+Type=simple
 ExecStart=/usr/bin/pibrick-installer-tui
 StandardInput=tty
 StandardOutput=tty
@@ -31,9 +34,10 @@ TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
 Restart=always
+RestartSec=1
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target
 SERVICE
 
     ln -sf ../pibrick-installer-tui.service \

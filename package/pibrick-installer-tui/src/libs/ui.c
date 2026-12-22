@@ -41,7 +41,16 @@ static void draw_menu_item(const Menu *m, int index, int cols, int top) {
         return;
     }
 
-    if (index == m->selected) {
+    if (page == PAGE_WIFI) {
+        /* Wi-Fi labels contain their own ANSI colors for the signal bars.
+           Keep selection highlighting on the marker so it cannot override
+           the signal indicator's green/yellow/red colors. */
+        if (index == m->selected)
+            printf("\033[38;5;214;1m  >  ");
+        else
+            printf("     ");
+        printf("\033[97m%s\033[0m", m->items[index]);
+    } else if (index == m->selected) {
         printf("\033[38;5;214;1m");
         printf("  >  %-*.*s", card_width - 5, card_width - 5, m->items[index]);
         printf("\033[0m");

@@ -410,17 +410,47 @@ static WifiSecurity wifi_parse_security(const char *flags) {
 
 static void wifi_format_network_item(int index) {
     const WifiNetwork *network = &wifi_networks[index];
-    char bars[5] = "    ";
     int strength = network->signal_dbm > -50 ? 4 : network->signal_dbm > -60 ? 3 :
                    network->signal_dbm > -70 ? 2 : 1;
-    for (int i = 0; i < strength; ++i) bars[i] = '|';
+    const char *active_color = network->signal_dbm > -60 ? "32" :
+                               network->signal_dbm > -70 ? "33" : "31";
     const char *security = network->security == WIFI_SECURITY_OPEN ? "OPEN" :
                            (network->security == WIFI_SECURITY_SAE ||
                             network->security == WIFI_SECURITY_SAE_ONLY) ? "WPA3" :
                            network->security == WIFI_SECURITY_UNSUPPORTED ? "EAP" : "WPA2";
-    static char labels[WIFI_MAX_NETWORKS][96];
-    snprintf(labels[index], sizeof(labels[index]), "%-25.25s %-4s [%s]",
-             network->ssid, security, bars);
+    static char labels[WIFI_MAX_NETWORKS][160];
+    int used = snprintf(labels[index], sizeof(labels[index]), "%-25.25s %-4s ",
+                        network->ssid, security);
+    if (used < 0 || (size_t)used >= sizeof(labels[index])) used = 0;
+
+    /* Fixed-width four-cell signal meter. Filled cells share one height;
+       color communicates quality and dim dots preserve the meter width. */
+    int written = snprintf(labels[index] + used, sizeof(labels[index]) - (size_t)used,
+                           "\033[%sm", active_color);
+    if (written < 0 || (size_t)written >= sizeof(labels[index]) - (size_t)used)
+        return;
+    used += written;
+
+    for (int i = 0; i < strength; ++i) {
+        written = snprintf(labels[index] + used, sizeof(labels[index]) - (size_t)used, "▄");
+        if (written < 0 || (size_t)written >= sizeof(labels[index]) - (size_t)used)
+            return;
+        used += written;
+    }
+
+    written = snprintf(labels[index] + used, sizeof(labels[index]) - (size_t)used,
+                       "\033[0m\033[90m");
+    if (written < 0 || (size_t)written >= sizeof(labels[index]) - (size_t)used)
+        return;
+    used += written;
+
+    for (int i = strength; i < 4; ++i) {
+        written = snprintf(labels[index] + used, sizeof(labels[index]) - (size_t)used, "▄");
+        if (written < 0 || (size_t)written >= sizeof(labels[index]) - (size_t)used)
+            return;
+        used += written;
+    }
+    snprintf(labels[index] + used, sizeof(labels[index]) - (size_t)used, "\033[0m");
     menus[PAGE_WIFI].items[index] = labels[index];
 }
 

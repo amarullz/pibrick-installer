@@ -34,7 +34,8 @@ typedef enum {
     PAGE_WELCOME, PAGE_WIFI, PAGE_SSID, PAGE_PASSWORD, PAGE_CONNECTING,
     PAGE_RELEASE, PAGE_EDITION, PAGE_TARGET, PAGE_CONFIRM,
     PAGE_DOWNLOAD, PAGE_FLASH, PAGE_VERIFY, PAGE_SUCCESS,
-    PAGE_TERMINAL_PROMPT, PAGE_SSH_PROMPT, PAGE_SYSTEM_ACTION, PAGE_COUNT
+    PAGE_TERMINAL_PROMPT, PAGE_SSH_PROMPT, PAGE_BOOT_SELECT,
+    PAGE_SYSTEM_ACTION, PAGE_COUNT
 } Page;
 
 typedef struct {
@@ -71,6 +72,9 @@ static Page page = PAGE_WELCOME;
 static int progress_value;
 static int system_action_poweroff;
 static Page system_action_return_page = PAGE_WELCOME;
+static uint32_t pending_boot_order;
+static int welcome_has_nvme;
+static char boot_order_error[160];
 static long long system_action_started_ms;
 static int system_action_seconds_left;
 static unsigned long long progress_current_bytes;
@@ -126,7 +130,7 @@ static void wifi_restore_selected_password(void);
 #endif
 
 static Menu menus[PAGE_COUNT] = {
-    [PAGE_WELCOME] = {"Welcome to piBrick OS", "A simple installer for your piBrick device", {"Start installation", "------", "Open Terminal", "------", "Reboot", "Power off"}, 6, 0},
+    [PAGE_WELCOME] = {"Welcome to piBrick OS", "A simple installer for your piBrick device", {"Start installation", "------", "Open Terminal", "------", "Reboot Into", "Reboot", "Power off"}, 7, 0},
     [PAGE_WIFI] = {"Connect to Wi-Fi", "Select a wireless network", {"piBrick-Home       WPA2   [||||]", "Workshop           WPA2   [||| ]", "Mobile Hotspot     WPA2   [||  ]", "------", "Other network...", "Rescan networks"}, 6, 0},
     [PAGE_SSID] = {"Hidden Wi-Fi network", "Enter the network name (SSID)", {NULL}, 0, 0},
     [PAGE_PASSWORD] = {"Wi-Fi password", "Enter the password for the selected network", {NULL}, 0, 0},
@@ -138,7 +142,8 @@ static Menu menus[PAGE_COUNT] = {
     [PAGE_DOWNLOAD] = {"Downloading piBrick OS", "Press C to stop the download", {"C  Stop download"}, 1, 0},
     [PAGE_FLASH] = {"Installing piBrick OS", "Writing image to selected storage", {"Do not power off your device"}, 1, 0},
     [PAGE_VERIFY] = {"Verifying installation", "Checking the written image", {"Please wait..."}, 1, 0},
-    [PAGE_SUCCESS] = {"Installation complete!", "piBrick OS has been installed successfully", {"Reboot device", "Power off"}, 2, 0},
+    [PAGE_SUCCESS] = {"Installation complete!", "piBrick OS has been installed successfully", {"Reboot into installed OS", "Reboot device", "Power off"}, 3, 0},
+    [PAGE_BOOT_SELECT] = {"Reboot Into", "Choose which storage device to boot first", {"NVMe", "eMMC"}, 2, 0},
     [PAGE_TERMINAL_PROMPT] = {"Open Terminal", "Would you like to connect to Wi-Fi first?", {"Connect to Wi-Fi, then open terminal", "Open terminal without Wi-Fi", "Cancel"}, 3, 0},
     [PAGE_SSH_PROMPT] = {"Enable SSH server?", "Allow remote terminal access over Wi-Fi?", {"Yes, enable SSH server", "No, continue without SSH"}, 2, 0}
 };
@@ -197,6 +202,70 @@ static int installer_device_exists(const char *path) {
     return path && stat(path, &st) == 0 && S_ISBLK(st.st_mode);
 }
 
+/* Refresh only the availability-dependent item; all existing menu labels,
+ * separators, and their order remain unchanged. */
+static void refresh_welcome_menu(void) {
+    welcome_has_nvme = installer_device_exists(PIBRICK_NVME_DEVICE_PATH);
+    if (welcome_has_nvme) {
+        menus[PAGE_WELCOME].items[4] = "Reboot Into";
+        menus[PAGE_WELCOME].items[5] = "Reboot";
+        menus[PAGE_WELCOME].items[6] = "Power off";
+        menus[PAGE_WELCOME].count = 7;
+    } else {
+        menus[PAGE_WELCOME].items[4] = "Reboot";
+        menus[PAGE_WELCOME].items[5] = "Power off";
+        menus[PAGE_WELCOME].items[6] = NULL;
+        menus[PAGE_WELCOME].count = 6;
+    }
+    if (menus[PAGE_WELCOME].selected >= menus[PAGE_WELCOME].count)
+        menus[PAGE_WELCOME].selected = menus[PAGE_WELCOME].count - 1;
+}
+
+/* Raspberry Pi property mailbox: set EEPROM boot order using /dev/vcio.
+ * This is the equivalent of:
+ *   vcmailbox 0x0003808b 4 4 <boot-order>
+ */
+#ifndef IOCTL_MBOX_PROPERTY
+#define IOCTL_MBOX_PROPERTY _IOWR(100, 0, char *)
+#endif
+
+static int set_boot_order(uint32_t boot_order) {
+    int fd;
+    uint32_t message[7] = {
+        (uint32_t)sizeof(message),
+        0,
+        0x0003808b,
+        4,
+        4,
+        boot_order,
+        0
+    };
+
+    fd = open("/dev/vcio", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(boot_order_error, sizeof(boot_order_error),
+                 "Cannot open /dev/vcio: %.120s", strerror(errno));
+        return -1;
+    }
+
+    if (ioctl(fd, IOCTL_MBOX_PROPERTY, message) < 0) {
+        snprintf(boot_order_error, sizeof(boot_order_error),
+                 "Mailbox request failed: %.120s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    close(fd);
+
+    if (message[1] != 0x80000000 || message[4] != 0x80000004) {
+        snprintf(boot_order_error, sizeof(boot_order_error),
+                 "Mailbox rejected the boot-order request");
+        return -1;
+    }
+
+    boot_order_error[0] = '\0';
+    return 0;
+}
+
 static void open_target_page(void) {
     target_device_count = 0;
     menus[PAGE_TARGET].count = 0;
@@ -247,6 +316,7 @@ static void begin_system_action(int poweroff) {
 }
 
 static void cancel_system_action(void) {
+    pending_boot_order = 0;
     page = system_action_return_page;
     system_action_started_ms = 0;
     system_action_seconds_left = 0;
@@ -257,6 +327,7 @@ static void cancel_system_action(void) {
 static void next_page(void) {
     switch (page) {
         case PAGE_WELCOME:
+            refresh_welcome_menu();
             switch (menus[PAGE_WELCOME].selected) {
                 case 0: open_wifi_page(); break;       /* Start installation */
                 case 2:
@@ -274,10 +345,40 @@ static void next_page(void) {
                         page = PAGE_TERMINAL_PROMPT;
                     }
                     break;
-                case 4: begin_system_action(0); break; /* Reboot */
-                case 5: begin_system_action(1); break; /* Power off */
+                case 4:
+                    if (welcome_has_nvme) {
+                        menus[PAGE_BOOT_SELECT].selected = 0;
+                        page = PAGE_BOOT_SELECT;
+                    } else {
+                        begin_system_action(0); /* Reboot */
+                    }
+                    break;
+                case 5:
+                    if (welcome_has_nvme)
+                        begin_system_action(0); /* Reboot */
+                    else
+                        begin_system_action(1); /* Power off */
+                    break;
+                case 6:
+                    if (welcome_has_nvme)
+                        begin_system_action(1); /* Power off */
+                    break;
                 default: break;                        /* Separators are not actions */
             }
+            break;
+        case PAGE_BOOT_SELECT:
+            if (!installer_device_exists(PIBRICK_NVME_DEVICE_PATH)) {
+                menus[PAGE_BOOT_SELECT].subtitle = "NVMe is no longer available";
+                page = PAGE_WELCOME;
+                refresh_welcome_menu();
+                break;
+            }
+            /* BOOT_ORDER is evaluated from the least-significant nibble:
+             * 0xF16 = NVMe (6), then eMMC/SD (1).
+             * 0xF61 = eMMC/SD (1), then NVMe (6). */
+            pending_boot_order = menus[PAGE_BOOT_SELECT].selected == 0
+                               ? 0xF16u : 0xF61u;
+            begin_system_action(0);
             break;
         case PAGE_TERMINAL_PROMPT:
             if (menus[PAGE_TERMINAL_PROMPT].selected == 0) {
@@ -505,10 +606,21 @@ static void next_page(void) {
             }
             break;
         case PAGE_SUCCESS:
-            if (menus[PAGE_SUCCESS].selected == 0)
-                begin_system_action(0); /* Reboot */
-            else if (menus[PAGE_SUCCESS].selected == 1)
+            if (menus[PAGE_SUCCESS].selected == 0) {
+                pending_boot_order = 0;
+                if (installer_device_exists(PIBRICK_NVME_DEVICE_PATH)) {
+                    pending_boot_order = strcmp(target_device_path,
+                                                PIBRICK_NVME_DEVICE_PATH) == 0
+                                       ? 0xF16u : 0xF61u;
+                }
+                begin_system_action(0); /* Reboot into installed OS */
+            } else if (menus[PAGE_SUCCESS].selected == 1) {
+                pending_boot_order = 0;
+                begin_system_action(0); /* Reboot without changing boot order */
+            } else if (menus[PAGE_SUCCESS].selected == 2) {
+                pending_boot_order = 0;
                 begin_system_action(1); /* Power off */
+            }
             break;
         default: break;
     }
@@ -516,8 +628,9 @@ static void next_page(void) {
 
 static void back_page(void) {
     switch (page) {
-        case PAGE_TERMINAL_PROMPT: page = PAGE_WELCOME; break;
-        case PAGE_SSH_PROMPT: page = PAGE_WELCOME; break;
+        case PAGE_TERMINAL_PROMPT: page = PAGE_WELCOME; refresh_welcome_menu(); break;
+        case PAGE_SSH_PROMPT: page = PAGE_WELCOME; refresh_welcome_menu(); break;
+        case PAGE_BOOT_SELECT: page = PAGE_WELCOME; refresh_welcome_menu(); break;
         case PAGE_SYSTEM_ACTION: cancel_system_action(); break;
         case PAGE_WIFI: terminal_after_wifi = 0; page = PAGE_WELCOME; break;
         case PAGE_SSID: page = PAGE_WIFI; break;

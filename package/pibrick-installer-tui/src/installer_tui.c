@@ -11,6 +11,7 @@
 #include <locale.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -235,6 +236,33 @@ static void perform_system_action(int poweroff) {
 
     fflush(stdout);
     restore_terminal();
+
+    /* Apply the requested boot order immediately before rebooting. If NVMe
+     * disappeared during the countdown, leave the current boot order alone. */
+    if (!poweroff && pending_boot_order != 0) {
+        uint32_t requested_order = pending_boot_order;
+        pending_boot_order = 0;
+        if (installer_device_exists(PIBRICK_NVME_DEVICE_PATH) &&
+            set_boot_order(requested_order) != 0) {
+            fprintf(stderr, "\nUnable to set boot order: %s\n",
+                    boot_order_error[0] ? boot_order_error : "unknown mailbox error");
+            fprintf(stderr, "Press Enter to return to piBrick Installer...");
+            fflush(stderr);
+            (void)getchar();
+
+            page = system_action_return_page;
+            system_action_started_ms = 0;
+            system_action_seconds_left = 0;
+            progress_value = 0;
+            configure_terminal();
+#ifndef PIBRICK_TUI_DISABLE_MOUSE
+            find_mouse();
+#endif
+            draw_screen();
+            return;
+        }
+    }
+
     sync();
 
     if (reboot(poweroff ? RB_POWER_OFF : RB_AUTOBOOT) == 0) {
@@ -272,6 +300,7 @@ int main(void) {
     start_brightness_mouse_worker();
 #endif
 
+    refresh_welcome_menu();
     draw_screen();
 
     while (running) {
